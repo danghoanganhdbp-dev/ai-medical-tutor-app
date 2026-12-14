@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import html
 from pathlib import Path
+import re
 from typing import Dict, List
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from src.config import DEFAULT_GEMINI_MODEL, SUPPORTED_GEMINI_MODELS, AppConfig
-from src.constitution import AGENT_CONSTITUTION, SAFETY_DISCLAIMER
+from src.constitution import AGENT_CONSTITUTION, SAFETY_DISCLAIMER, STUDY_MODES
 from src.knowledge import KnowledgeEngine
 from src.memory import MemoryOrchestrator
 from src.planner import LearningPlanner, is_lecture_topic
@@ -70,6 +73,34 @@ def jump_to_study_room(topic_id: str, exam_mode: str = "theory_mcq") -> None:
     st.session_state["jump_exam_mode"] = exam_mode
     st.session_state["auto_start_jump"] = True
     st.rerun()
+
+
+def render_message_with_diagrams(content: str) -> None:
+    """Render Markdown prose and any ```mermaid ... ``` diagrams cleanly."""
+    parts = re.split(r"```mermaid\s*(.*?)```", content or "", flags=re.S | re.I)
+    for idx, part in enumerate(parts):
+        if idx % 2 == 0:
+            if part.strip():
+                st.markdown(part)
+        else:
+            diagram_code = part.strip()
+            if diagram_code:
+                escaped = html.escape(diagram_code)
+                line_cnt = max(6, len(diagram_code.splitlines()))
+                height = min(560, max(240, line_cnt * 34 + 60))
+                components.html(
+                    f"""
+                    <div style="background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;padding:12px;overflow-x:auto;">
+                      <pre class="mermaid" style="margin:0;text-align:center;">{escaped}</pre>
+                    </div>
+                    <script type="module">
+                      import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+                      mermaid.initialize({{ startOnLoad: true, theme: 'default', securityLevel: 'loose' }});
+                    </script>
+                    """,
+                    height=height,
+                    scrolling=True,
+                )
 
 
 def filter_topics_ui(
@@ -322,7 +353,7 @@ elif menu == "2. Study Room":
             default_idx = topic_ids.index(jump_tid) if jump_tid in topic_ids else 0
             mode_idx = 1 if jump_mode == "practical_case" else 0
 
-            col1, col2 = st.columns([2, 1])
+            col1, col2, col3 = st.columns([1.8, 1.1, 1.3])
             with col1:
                 topic_map = {t["id"]: t for t in filtered_topics}
                 sel_topic_id = st.selectbox(
@@ -338,6 +369,12 @@ elif menu == "2. Study Room":
                     index=mode_idx,
                     format_func=lambda m: "Lý thuyết Trắc nghiệm (Ngày 24)" if m == "theory_mcq" else "Thực hành Lâm sàng (Ngày 30)",
                 )
+            with col3:
+                study_mode = st.selectbox(
+                    "Hình thức học:",
+                    options=list(STUDY_MODES.keys()),
+                    format_func=lambda k: STUDY_MODES[k],
+                )
 
             selected_topic = topic_map[sel_topic_id]
             col_btn1, col_btn2, col_btn3 = st.columns(3)
@@ -347,13 +384,20 @@ elif menu == "2. Study Room":
 
             if start_clicked or auto_start:
                 try:
-                    with st.spinner("AI Tutor đang chuẩn bị câu hỏi gợi nhớ chủ động..."):
-                        res = tutor.start_or_continue_topic(selected_subject_id, sel_topic_id, exam_mode=exam_mode, resume_checkpoint=True)
+                    with st.spinner("Gia sư AI đang chuẩn bị phiên học linh hoạt..."):
+                        res = tutor.start_or_continue_topic(
+                            selected_subject_id,
+                            sel_topic_id,
+                            exam_mode=exam_mode,
+                            study_mode=study_mode,
+                            resume_checkpoint=True,
+                        )
                     st.session_state["active_session_id"] = res["session_id"]
                     st.session_state["active_topic_id"] = sel_topic_id
                     st.session_state["chat_history"] = res.get("history", [])
                     st.session_state["citations"] = res.get("citations", [])
                     st.session_state["adaptive_profile"] = res.get("adaptive_profile", {})
+                    st.session_state["pareto_pack"] = None
                     if res.get("resumed"):
                         st.toast("Đã khôi phục phiên học trước đó!", icon="✅")
                 except TutorAIError as exc:
@@ -363,13 +407,20 @@ elif menu == "2. Study Room":
 
             if restart_clicked:
                 try:
-                    with st.spinner("AI Tutor đang tạo câu hỏi mới..."):
-                        res = tutor.start_or_continue_topic(selected_subject_id, sel_topic_id, exam_mode=exam_mode, resume_checkpoint=False)
+                    with st.spinner("Gia sư AI đang mở phiên mới theo hình thức bạn chọn..."):
+                        res = tutor.start_or_continue_topic(
+                            selected_subject_id,
+                            sel_topic_id,
+                            exam_mode=exam_mode,
+                            study_mode=study_mode,
+                            resume_checkpoint=False,
+                        )
                     st.session_state["active_session_id"] = res["session_id"]
                     st.session_state["active_topic_id"] = sel_topic_id
                     st.session_state["chat_history"] = res.get("history", [])
                     st.session_state["citations"] = res.get("citations", [])
                     st.session_state["adaptive_profile"] = res.get("adaptive_profile", {})
+                    st.session_state["pareto_pack"] = None
                 except TutorAIError as exc:
                     st.error(str(exc))
                 except Exception as exc:
@@ -402,6 +453,38 @@ elif menu == "2. Study Room":
             else:
                 external_excerpt = ""
 
+            # Quick interactive coach buttons (80/20 + Visual Diagram + Deep Expansion)
+            q_col1, q_col2, q_col3 = st.columns(3)
+            pareto_clicked = q_col1.button("🎯 Lõi 20% bài này (80/20)", use_container_width=True)
+            diagram_clicked = q_col2.button("🖼️ Vẽ sơ đồ cơ chế / chẩn đoán", use_container_width=True)
+            expand_clicked = q_col3.button("🔍 Mở rộng 80% chuyên sâu", use_container_width=True)
+
+            if pareto_clicked:
+                try:
+                    with st.spinner("Đang chắt lọc 20% kiến thức cốt lõi & sơ đồ tư duy..."):
+                        st.session_state["pareto_pack"] = tutor.generate_pareto_80_20(
+                            selected_subject_id,
+                            sel_topic_id,
+                            exam_mode=exam_mode,
+                        )
+                except TutorAIError as exc:
+                    st.error(str(exc))
+                except Exception as exc:
+                    st.error(f"Không thể tạo khung 80/20: {exc}")
+
+            if st.session_state.get("pareto_pack") and st.session_state["pareto_pack"]["topic"]["id"] == sel_topic_id:
+                pp = st.session_state["pareto_pack"]
+                with st.expander("🎯 Bản đồ 80/20: Nắm chắc 20% cốt lõi -> Mở rộng 80%", expanded=True):
+                    st.markdown("**1. Lõi 20% sống còn (Ưu tiên nhớ chắc để ăn 80% điểm thi):**")
+                    for item in pp.get("core_20", []):
+                        st.markdown(f"- {item}")
+                    if pp.get("mermaid_diagram"):
+                        st.markdown("**2. Sơ đồ trực quan cơ chế & xử trí:**")
+                        render_message_with_diagrams(f"```mermaid\n{pp['mermaid_diagram']}\n```")
+                    with st.expander("🔓 Mở rộng 80% kiến thức chuyên sâu (khi đã chắc phần lõi)"):
+                        for item in pp.get("expand_80", []):
+                            st.markdown(f"- {item}")
+
             if st.session_state.get("citations"):
                 with st.expander("📚 Nguồn tài liệu đối chiếu"):
                     for cit in st.session_state["citations"]:
@@ -409,29 +492,42 @@ elif menu == "2. Study Room":
 
             for msg in st.session_state.get("chat_history", []):
                 with st.chat_message(msg["role"]):
-                    st.markdown(msg["content"])
+                    if msg["role"] == "assistant":
+                        render_message_with_diagrams(msg["content"])
+                    else:
+                        st.markdown(msg["content"])
+
+            quick_prompt = ""
+            if diagram_clicked:
+                quick_prompt = f"Hãy vẽ sơ đồ trực quan cơ chế bệnh sinh và lưu đồ chẩn đoán bài {selected_topic['title']} giúp tôi dễ hình dung."
+            elif expand_clicked:
+                quick_prompt = f"Tôi đã nắm ý chính rồi, hãy mở rộng sang 80% kiến thức nâng cao, thể ít gặp và bẫy đề thi của bài {selected_topic['title']}."
 
             if st.session_state.get("active_session_id"):
-                user_ans = st.chat_input("Nhập câu trả lời / lập luận của bạn (không nhìn tài liệu)...")
-                if user_ans:
-                    st.session_state["chat_history"].append({"role": "user", "content": user_ans})
+                user_ans = st.chat_input("Hỏi bất kỳ chỗ nào chưa hiểu, yêu cầu vẽ sơ đồ, hoặc trả lời Gia sư...")
+                outgoing = quick_prompt or user_ans
+                if outgoing:
+                    st.session_state["chat_history"].append({"role": "user", "content": outgoing})
                     try:
-                        with st.spinner("AI Tutor đang đánh giá theo 5 tiêu chí..."):
-                            eval_res = tutor.submit_answer(
+                        with st.spinner("Gia sư AI đang suy nghĩ & phản hồi..."):
+                            turn_res = tutor.conversational_turn(
                                 session_id=st.session_state["active_session_id"],
                                 subject_id=selected_subject_id,
                                 topic_id=sel_topic_id,
-                                user_answer=user_ans,
+                                user_message=outgoing,
                                 exam_mode=exam_mode,
+                                study_mode="visual_diagram" if diagram_clicked else study_mode,
                                 external_excerpt=external_excerpt,
                             )
-                        st.session_state["chat_history"].append({"role": "assistant", "content": eval_res["tutor_reply"]})
-                        st.session_state["adaptive_profile"] = eval_res["adaptive_profile"]
+                        st.session_state["chat_history"].append({"role": "assistant", "content": turn_res["tutor_reply"]})
+                        st.session_state["adaptive_profile"] = turn_res["adaptive_profile"]
                         st.rerun()
                     except TutorAIError as exc:
                         st.error(str(exc))
                     except Exception as exc:
-                        st.error(f"Lỗi khi chấm câu trả lời: {exc}")
+                        st.error(f"Lỗi khi xử lý hội thoại: {exc}")
+            elif quick_prompt:
+                st.info("Hãy bấm **▶️ Bắt đầu / Tiếp tục bài cũ** ở trên trước khi yêu cầu sơ đồ hoặc mở rộng trong chat.")
 
             if st.session_state.get("last_study_report"):
                 rep = st.session_state["last_study_report"]

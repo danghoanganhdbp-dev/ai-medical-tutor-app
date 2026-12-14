@@ -17,6 +17,7 @@ import requests
 
 BACKUP_TABLES = [
     "user_profile",
+    "app_preferences",
     "subjects",
     "topics",
     "knowledge_sources",
@@ -33,6 +34,8 @@ BACKUP_TABLES = [
     "conversations",
     "messages",
 ]
+
+FORBIDDEN_PREFERENCE_KEYS = ("gemini_api_key", "github_token", "api_key", "token", "password", "secret")
 
 
 def utc_now_iso() -> str:
@@ -314,6 +317,12 @@ class HybridStorage:
                     FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS app_preferences (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_messages_conv_time
                 ON messages(conversation_id, created_at ASC);
                 """
@@ -491,6 +500,38 @@ class HybridStorage:
             )
         return self.get_user_profile()
 
+    def get_preference(self, key: str, default: str = "") -> str:
+        """Read a non-secret synced preference from SQLite."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM app_preferences WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_preference(self, key: str, value: str) -> None:
+        """Persist a non-secret synced preference; strictly reject secret keys."""
+        clean_key = (key or "").strip()
+        if not clean_key:
+            raise ValueError("Tên cấu hình không được để trống.")
+        low_key = clean_key.lower()
+        if any(bad in low_key for bad in FORBIDDEN_PREFERENCE_KEYS):
+            raise ValueError(f"Không được lưu khóa bí mật `{clean_key}` vào bảng đồng bộ (RULE 11).")
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_preferences (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, (value or "").strip(), now),
+            )
+
+    def get_all_preferences(self) -> Dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT key, value FROM app_preferences").fetchall()
+            return {str(r["key"]): str(r["value"]) for r in rows}
+
     def _get_max_updated_at(self, conn: sqlite3.Connection) -> str:
         max_ts = ""
         for table in BACKUP_TABLES:
@@ -499,6 +540,11 @@ class HybridStorage:
             if ts > max_ts:
                 max_ts = ts
         return max_ts
+
+    def get_max_updated_at(self) -> str:
+        """Return latest ISO-8601 updated_at across all synced learning & preference tables."""
+        with self.connect() as conn:
+            return self._get_max_updated_at(conn)
 
     def create_local_backup(self, tag: str = "manual") -> Dict[str, Any]:
         """Create an integrity-checked JSON backup of all learning tables (never includes .env secrets)."""
@@ -636,6 +682,7 @@ class HybridStorage:
         token: str,
         branch: str = "main",
         remote_dir: str = "backups",
+        remote_filename: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Push an encrypted-safe local JSON backup to a private GitHub repo via REST API."""
         clean_repo = parse_github_repo(repo)
@@ -649,7 +696,8 @@ class HybridStorage:
         if not bkp_path.exists():
             return {"status": "error", "message": f"Không tìm thấy file backup: {bkp_path}"}
 
-        remote_rel = f"{remote_dir.strip('/')}/{bkp_path.name}" if remote_dir.strip("/") else bkp_path.name
+        target_name = remote_filename or bkp_path.name
+        remote_rel = f"{remote_dir.strip('/')}/{target_name}" if remote_dir.strip("/") else target_name
         url = f"https://api.github.com/repos/{clean_repo}/contents/{remote_rel}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -765,9 +813,147 @@ class HybridStorage:
                 "message": f"Không kết nối được GitHub ({exc.__class__.__name__}). Tiếp tục dùng dữ liệu trên máy.",
             }
 
+    def sync_with_github(
+        self,
+        repo: str,
+        token: str,
+        branch: str = "main",
+        remote_dir: str = "backups",
+        direction: str = "auto",
+    ) -> Dict[str, Any]:
+        """Two-way conflict-safe sync via canonical latest_sync.json on GitHub Private Repo."""
+        clean_repo = parse_github_repo(repo)
+        if not clean_repo or not token:
+            return {"status": "skipped", "message": "Chưa cấu hình GitHub Repo hoặc Token."}
+
+        if direction == "push":
+            bkp = self.create_local_backup(tag="sync")
+            res = self.push_backup_to_github(
+                backup_file=Path(bkp["file_path"]),
+                repo=clean_repo,
+                token=token,
+                branch=branch,
+                remote_dir=remote_dir,
+                remote_filename="latest_sync.json",
+            )
+            if res.get("status") == "synced":
+                return {
+                    "status": "pushed",
+                    "local_max_updated_at": bkp.get("max_updated_at", ""),
+                    "message": "Đã đẩy dữ liệu mới nhất lên GitHub.",
+                }
+            return res
+
+        rel_dir = remote_dir.strip("/")
+        sync_rel = f"{rel_dir}/latest_sync.json" if rel_dir else "latest_sync.json"
+        sync_url = f"https://api.github.com/repos/{clean_repo}/contents/{sync_rel}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github.raw+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+        try:
+            raw_bytes: Optional[bytes] = None
+            resp = requests.get(sync_url, headers=headers, params={"ref": branch}, timeout=12)
+            if resp.status_code == 200:
+                raw_bytes = resp.content
+            elif resp.status_code == 404:
+                # Backward-compatible migration: check legacy timestamped backup_*.json files
+                list_url = f"https://api.github.com/repos/{clean_repo}/contents/{rel_dir}" if rel_dir else f"https://api.github.com/repos/{clean_repo}/contents"
+                list_resp = requests.get(
+                    list_url,
+                    headers={**headers, "Accept": "application/vnd.github+json"},
+                    params={"ref": branch},
+                    timeout=12,
+                )
+                if list_resp.status_code == 200 and isinstance(list_resp.json(), list):
+                    json_files = [
+                        it for it in list_resp.json()
+                        if it.get("type") == "file" and it.get("name", "").endswith(".json")
+                    ]
+                    if json_files:
+                        newest = sorted(json_files, key=lambda x: x["name"])[-1]
+                        dl_resp = requests.get(newest["url"], headers=headers, timeout=15)
+                        if dl_resp.status_code == 200:
+                            raw_bytes = dl_resp.content
+
+                if raw_bytes is None:
+                    if direction == "auto" and not self.is_pristine_seed():
+                        bkp = self.create_local_backup(tag="init_sync")
+                        push_res = self.push_backup_to_github(
+                            backup_file=Path(bkp["file_path"]),
+                            repo=clean_repo,
+                            token=token,
+                            branch=branch,
+                            remote_dir=remote_dir,
+                            remote_filename="latest_sync.json",
+                        )
+                        if push_res.get("status") == "synced":
+                            return {
+                                "status": "pushed",
+                                "local_max_updated_at": bkp.get("max_updated_at", ""),
+                                "message": "Đã khởi tạo bản đồng bộ đầu tiên lên GitHub.",
+                            }
+                        return push_res
+                    return {"status": "empty", "message": "Chưa có dữ liệu đồng bộ trên GitHub."}
+            else:
+                return {"status": "error", "message": f"GitHub API lỗi {resp.status_code}"}
+
+            try:
+                envelope = json.loads(raw_bytes.decode("utf-8"))
+                payload = envelope.get("payload") or {}
+                expected_sha = envelope.get("sha256") or ""
+                if not payload or _compute_payload_checksum(payload) != expected_sha:
+                    return {"status": "error", "message": "Dữ liệu đồng bộ trên GitHub không hợp lệ hoặc hỏng checksum."}
+            except Exception as exc:
+                return {"status": "error", "message": f"Không đọc được file đồng bộ trên GitHub ({exc})."}
+
+            remote_max_ts = str(payload.get("max_updated_at") or "")
+            local_max_ts = self.get_max_updated_at()
+            pristine = self.is_pristine_seed()
+
+            if pristine or (remote_max_ts and (not local_max_ts or remote_max_ts > local_max_ts)):
+                target = self.backups_dir / "latest_sync.json"
+                target.write_bytes(raw_bytes)
+                restore_res = self.restore_local_backup(target, allow_overwrite_newer=pristine)
+                if restore_res.get("status") == "restored":
+                    return {
+                        "status": "pulled",
+                        "remote_max_updated_at": remote_max_ts,
+                        "message": "Đã tự động tải tiến độ & cài đặt mới nhất từ GitHub.",
+                    }
+                return restore_res
+
+            if direction == "auto" and local_max_ts and (not remote_max_ts or local_max_ts > remote_max_ts):
+                bkp = self.create_local_backup(tag="auto_push")
+                push_res = self.push_backup_to_github(
+                    backup_file=Path(bkp["file_path"]),
+                    repo=clean_repo,
+                    token=token,
+                    branch=branch,
+                    remote_dir=remote_dir,
+                    remote_filename="latest_sync.json",
+                )
+                if push_res.get("status") == "synced":
+                    return {
+                        "status": "pushed",
+                        "local_max_updated_at": local_max_ts,
+                        "message": "Đã tự động đẩy tiến độ mới nhất lên GitHub.",
+                    }
+                return push_res
+
+            return {"status": "up_to_date", "message": "Dữ liệu trên máy và GitHub đã đồng bộ."}
+        except requests.RequestException as exc:
+            return {
+                "status": "offline",
+                "message": f"Không có mạng / chưa nối được GitHub ({exc.__class__.__name__}). Dữ liệu vẫn lưu an toàn trên máy.",
+            }
+
     def is_pristine_seed(self) -> bool:
         """Return True if database only contains initial seed rows and no user study/topic data."""
         user_tables = (
+            "app_preferences",
             "topics",
             "study_sessions",
             "episodic_memory",

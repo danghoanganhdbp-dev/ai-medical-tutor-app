@@ -796,3 +796,55 @@ Chúc bạn học tốt!"""
             topic["id"],
             "không có json nào ở đây",
         )
+
+
+def test_27_multidept_balanced_and_urgent_80_20_bundling(env):
+    """TEST 27: Ưu tiên B1 xếp sớm nhất nhưng vẫn chia đều các khoa đã chọn, và tự gộp bài theo lõi 20% khi gấp."""
+    # Seed 3 departments: B1 (10 topics), B2 (8 topics), B3 (8 topics)
+    b1_ids = []
+    included_ids = []
+    for i in range(10):
+        t = env["storage"].upsert_topic(
+            "ngoai_khoa",
+            f"Cấp cứu B1 bài {i + 1}",
+            source_type="github_md",
+            source_ref=f"ngoai_khoa/B1/b1_{i + 1}.md",
+            importance=5 if i < 2 else 3,
+        )
+        b1_ids.append(t["id"])
+        included_ids.append(t["id"])
+    for dept in ("B2", "B3"):
+        for i in range(8):
+            t = env["storage"].upsert_topic(
+                "ngoai_khoa",
+                f"Bệnh lý {dept} bài {i + 1}",
+                source_type="github_md",
+                source_ref=f"ngoai_khoa/{dept}/{dept.lower()}_{i + 1}.md",
+                importance=5 if i == 0 else 3,
+            )
+            included_ids.append(t["id"])
+
+    # Tight 4-day window before theory exam -> 8 slots for 26 topics
+    created = env["planner"].generate_exam_plan(
+        subject_id="ngoai_khoa",
+        start_date=date(2026, 12, 20),
+        theory_exam_date=date(2026, 12, 24),
+        practical_exam_date=date(2026, 12, 30),
+        daily_minutes=90,
+        weak_topic_ids=b1_ids,
+        included_topic_ids=included_ids,
+        pareto_80_20=True,
+    )
+    theory_items = [it for it in created if it["session_type"] != "practical_case"]
+    assert len(theory_items) == 8
+
+    topic_refs = {t["id"]: t["source_ref"] for t in env["storage"].list_topics("ngoai_khoa")}
+    scheduled_depts = [topic_refs[it["topic_id"]].split("/")[1] for it in theory_items]
+
+    # 1. Priority dept B1 comes FIRST
+    assert scheduled_depts[0] == "B1"
+    # 2. All 3 selected departments (B1, B2, B3) are represented — never 100% B1
+    assert {"B1", "B2", "B3"}.issubset(set(scheduled_depts))
+    # 3. Tight window triggers Core 20% bundling
+    assert any("Gộp" in it["goal"] and "Lõi 20%" in it["goal"] for it in theory_items)
+    assert any(it["tasks"] and it["tasks"][0].startswith("Cụm gộp") for it in theory_items)

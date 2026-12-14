@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
@@ -24,10 +25,110 @@ NON_LECTURE_KEYWORDS: tuple[str, ...] = (
 )
 
 
+HIGH_YIELD_KEYWORDS: tuple[str, ...] = (
+    "cấp cứu",
+    "chấn thương",
+    "viêm",
+    "tắc",
+    "thủng",
+    "gãy",
+    "sỏi",
+    "ung thư",
+    "sốc",
+    "chảy máu",
+    "áp xe",
+    "thoát vị",
+    "mặt bệnh",
+    "tổng hợp",
+    "vỡ",
+    "bỏng",
+    "hẹp",
+)
+
+
 def is_lecture_topic(title: str) -> bool:
     """Return False for administrative reports, duty logs, or old exam sheets."""
     low = (title or "").strip().lower()
     return not any(kw in low for kw in NON_LECTURE_KEYWORDS)
+
+
+def _extract_department(topic: Dict[str, Any], subject_id: str) -> str:
+    """Resolve department/folder group cleanly without touching DB schema."""
+    if topic.get("source_type") == "external_guide":
+        return "Đề cương ngoài"
+    ref = (topic.get("source_ref") or "").replace("\\", "/")
+    prefix = f"{subject_id}/"
+    if ref.startswith(prefix):
+        ref = ref[len(prefix) :]
+    if "/" in ref:
+        return ref.split("/", 1)[0]
+    return "Chung"
+
+
+def _high_yield_score(topic: Dict[str, Any]) -> int:
+    """Score topic exam yield from importance, difficulty, and core clinical keywords."""
+    base = int(topic.get("importance", 3)) * 2 + int(topic.get("difficulty_level", 2))
+    low = (topic.get("title") or "").lower()
+    bonus = sum(2 for kw in HIGH_YIELD_KEYWORDS if kw in low)
+    return base + min(8, bonus)
+
+
+def _allocate_dept_slots(
+    dept_order: List[str],
+    dept_topics: Dict[str, List[Dict[str, Any]]],
+    priority_depts: set[str],
+    total_slots: int,
+) -> Dict[str, int]:
+    """Allocate study slots across all selected departments (priority first, never starving others)."""
+    if total_slots <= 0 or not dept_order:
+        return {}
+    if total_slots < len(dept_order):
+        return {d: (1 if i < total_slots else 0) for i, d in enumerate(dept_order)}
+
+    alloc = {d: 1 for d in dept_order}
+    rem = total_slots - len(dept_order)
+    while rem > 0:
+        under_cap = [d for d in dept_order if alloc[d] < len(dept_topics[d])]
+        candidates = under_cap or dept_order
+        best = max(
+            candidates,
+            key=lambda d: (len(dept_topics[d]) * (1.5 if d in priority_depts else 1.0)) / (alloc[d] + 0.5),
+        )
+        alloc[best] += 1
+        rem -= 1
+    return alloc
+
+
+def _build_phase_bundles(
+    dept_order: List[str],
+    dept_topics: Dict[str, List[Dict[str, Any]]],
+    core_ids: set[str],
+    alloc: Dict[str, int],
+    pareto_80_20: bool,
+) -> List[tuple[str, List[Dict[str, Any]]]]:
+    """Build ordered (dept, bundled_topics) slots prioritizing Core 20% and bundling when tight."""
+    slots: List[tuple[str, List[Dict[str, Any]]]] = []
+    for dept in dept_order:
+        n_slots = alloc.get(dept, 0)
+        tlist = dept_topics.get(dept) or []
+        if n_slots <= 0 or not tlist:
+            continue
+        if n_slots >= len(tlist):
+            for i in range(n_slots):
+                slots.append((dept, [tlist[i % len(tlist)]]))
+            continue
+
+        # Tight/urgent window: anchor slots on top high-yield/Core 20% topics, bundle companions (max 3/slot)
+        pool_len = min(len(tlist), n_slots * 3) if pareto_80_20 else len(tlist)
+        pool = tlist[:pool_len]
+        bundles: List[List[Dict[str, Any]]] = [[t] for t in pool[:n_slots]]
+        for idx, extra in enumerate(pool[n_slots:]):
+            target = bundles[idx % n_slots]
+            if len(target) < 3 or not pareto_80_20:
+                target.append(extra)
+        for b in bundles:
+            slots.append((dept, b))
+    return slots
 
 
 def _to_date(d: str | date) -> date:
@@ -91,8 +192,9 @@ class LearningPlanner:
         included_topic_ids: Optional[List[str]] = None,
         exclude_non_lecture: bool = True,
         replace_pending: bool = True,
+        pareto_80_20: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Generate a phased study plan for Theory MCQ (Day 24) and Practical Clinical (Day 30)."""
+        """Generate a balanced multi-department 80/20 plan (priority depts first, bundling when tight)."""
         start_d = _to_date(start_date)
         theory_d = _to_date(theory_exam_date)
         practical_d = _to_date(practical_exam_date)
@@ -109,20 +211,37 @@ class LearningPlanner:
         if not topics:
             return []
 
-        # Prioritize explicitly marked priority/weak topics first, then unmastered topics
-        def sort_key(t: Dict[str, Any]) -> tuple:
-            sem = self.memory.get_semantic_state(subject_id, t["id"])
+        sem_cache = {t["id"]: self.memory.get_semantic_state(subject_id, t["id"]) for t in topics}
+
+        def topic_sort_key(t: Dict[str, Any]) -> tuple:
+            sem = sem_cache[t["id"]]
             explicit_priority = 1 if t["id"] in weak_set else 0
             not_mastered = 1 if sem["mastery_state"] in ("NOT_LEARNED", "INTRODUCED") else 0
             return (
                 -explicit_priority,
                 -not_mastered,
-                -int(t.get("importance", 3)),
-                -int(t.get("difficulty_level", 2)),
+                -_high_yield_score(t),
                 t["title"],
             )
 
-        ordered_topics = sorted(topics, key=sort_key)
+        # Group by department so a priority dept (e.g. B1) is scheduled FIRST without starving others
+        dept_topics: Dict[str, List[Dict[str, Any]]] = {}
+        for t in topics:
+            dept = _extract_department(t, subject_id)
+            dept_topics.setdefault(dept, []).append(t)
+
+        priority_depts = {d for d, dlist in dept_topics.items() if any(t["id"] in weak_set for t in dlist)}
+        core_ids: set[str] = set()
+        for dept, dlist in dept_topics.items():
+            dlist.sort(key=topic_sort_key)
+            core_cnt = max(1, math.ceil(len(dlist) * 0.20))
+            for t in dlist[:core_cnt]:
+                core_ids.add(t["id"])
+
+        dept_order = sorted(
+            dept_topics.keys(),
+            key=lambda d: (0 if d in priority_depts else 1, -sum(1 for t in dept_topics[d] if t["id"] in weak_set), d),
+        )
         now = utc_now_iso()
 
         with self.storage.connect() as conn:
@@ -145,28 +264,48 @@ class LearningPlanner:
         if not theory_days:
             theory_days = [start_d]
 
+        theory_slots_needed = len(theory_days) * slots_per_day
+        theory_alloc = _allocate_dept_slots(dept_order, dept_topics, priority_depts, theory_slots_needed)
+        theory_bundles = _build_phase_bundles(dept_order, dept_topics, core_ids, theory_alloc, pareto_80_20)
+
         idx = 0
         for d in theory_days:
             for _ in range(slots_per_day):
-                topic = ordered_topics[idx % len(ordered_topics)]
+                dept, bundle = theory_bundles[idx % len(theory_bundles)]
                 idx += 1
-                sem = self.memory.get_semantic_state(subject_id, topic["id"])
+                primary = bundle[0]
+                sem = sem_cache[primary["id"]]
                 s_type = "review" if sem["mastery_state"] in ("UNDERSTOOD", "RETRIEVABLE", "APPLICABLE") else "theory_mcq"
-                source_badge = "[Đề cương ngoài]" if topic["source_type"] == "external_guide" else "[Database MD]"
-                tasks = [
-                    f"Active Recall không nhìn tài liệu: {topic['title']} ({source_badge})",
-                    "Giải thích cơ chế bệnh sinh & dấu hiệu đặc trưng",
-                    "Làm câu hỏi trắc nghiệm & phân tích phương án gây nhiễu",
-                ]
+                source_badge = "[Đề cương ngoài]" if primary["source_type"] == "external_guide" else "[Database MD]"
+                has_core = any(b["id"] in core_ids for b in bundle)
+
+                if len(bundle) > 1:
+                    core_tag = "Lõi 20% · " if (pareto_80_20 and has_core) else ""
+                    goal = f"[{core_tag}Gộp {len(bundle)} bài {dept}] {primary['title']} (+{len(bundle) - 1} bài)"
+                    bundled_names = " | ".join(b["title"] for b in bundle)
+                    tasks = [
+                        f"Cụm gộp ({dept}): {bundled_names}",
+                        "Nắm chắc 20% kiến thức cốt lõi (cơ chế, dấu hiệu đặc trưng, chẩn đoán & xử trí chính)",
+                        "Active Recall & làm câu hỏi trắc nghiệm tổng hợp của cụm bài",
+                    ]
+                else:
+                    core_prefix = "[Lõi 20%] " if (pareto_80_20 and primary["id"] in core_ids) else ""
+                    goal = f"{core_prefix}Ôn Lý thuyết ngày 24: {primary['title']}"
+                    tasks = [
+                        f"Active Recall không nhìn tài liệu: {primary['title']} ({source_badge})",
+                        "Giải thích cơ chế bệnh sinh & dấu hiệu đặc trưng",
+                        "Làm câu hỏi trắc nghiệm & phân tích phương án gây nhiễu",
+                    ]
+
                 item = self._insert_schedule_item(
                     subject_id=subject_id,
-                    topic_id=topic["id"],
+                    topic_id=primary["id"],
                     scheduled_date=d.isoformat(),
                     session_type=s_type,
                     duration_minutes=session_block_min,
-                    goal=f"Ôn Lý thuyết ngày 24: {topic['title']}",
+                    goal=goal,
                     tasks=tasks,
-                    priority=int(topic.get("importance", 3)) + (1 if topic["id"] in weak_set else 0),
+                    priority=int(primary.get("importance", 3)) + (1 if dept in priority_depts else 0),
                     now=now,
                 )
                 created_items.append(item)
@@ -179,27 +318,46 @@ class LearningPlanner:
             prac_days.append(cur)
             cur += timedelta(days=1)
 
-        for d in prac_days:
-            for _ in range(slots_per_day):
-                topic = ordered_topics[idx % len(ordered_topics)]
-                idx += 1
-                tasks = [
-                    f"Phân tích ca lâm sàng Ngoại khoa: {topic['title']}",
-                    "Biện luận triệu chứng cơ năng, thực thể & chẩn đoán phân biệt",
-                    "Đề xuất cận lâm sàng & nguyên tắc xử trí ban đầu",
-                ]
-                item = self._insert_schedule_item(
-                    subject_id=subject_id,
-                    topic_id=topic["id"],
-                    scheduled_date=d.isoformat(),
-                    session_type="practical_case",
-                    duration_minutes=session_block_min,
-                    goal=f"Ôn Thực hành ngày 30: {topic['title']}",
-                    tasks=tasks,
-                    priority=int(topic.get("importance", 3)) + 1,
-                    now=now,
-                )
-                created_items.append(item)
+        if prac_days:
+            prac_slots_needed = len(prac_days) * slots_per_day
+            prac_alloc = _allocate_dept_slots(dept_order, dept_topics, priority_depts, prac_slots_needed)
+            prac_bundles = _build_phase_bundles(dept_order, dept_topics, core_ids, prac_alloc, pareto_80_20)
+            p_idx = 0
+            for d in prac_days:
+                for _ in range(slots_per_day):
+                    dept, bundle = prac_bundles[p_idx % len(prac_bundles)]
+                    p_idx += 1
+                    primary = bundle[0]
+                    has_core = any(b["id"] in core_ids for b in bundle)
+                    if len(bundle) > 1:
+                        core_tag = "Lõi 20% · " if (pareto_80_20 and has_core) else ""
+                        goal = f"[{core_tag}Gộp {len(bundle)} ca {dept}] {primary['title']} (+{len(bundle) - 1} bài)"
+                        bundled_names = " | ".join(b["title"] for b in bundle)
+                        tasks = [
+                            f"Cụm ca lâm sàng ({dept}): {bundled_names}",
+                            "Biện luận triệu chứng cơ năng, thực thể & chẩn đoán phân biệt cốt lõi",
+                            "Đề xuất cận lâm sàng & nguyên tắc xử trí ban đầu",
+                        ]
+                    else:
+                        core_prefix = "[Lõi 20%] " if (pareto_80_20 and primary["id"] in core_ids) else ""
+                        goal = f"{core_prefix}Ôn Thực hành ngày 30: {primary['title']}"
+                        tasks = [
+                            f"Phân tích ca lâm sàng Ngoại khoa: {primary['title']}",
+                            "Biện luận triệu chứng cơ năng, thực thể & chẩn đoán phân biệt",
+                            "Đề xuất cận lâm sàng & nguyên tắc xử trí ban đầu",
+                        ]
+                    item = self._insert_schedule_item(
+                        subject_id=subject_id,
+                        topic_id=primary["id"],
+                        scheduled_date=d.isoformat(),
+                        session_type="practical_case",
+                        duration_minutes=session_block_min,
+                        goal=goal,
+                        tasks=tasks,
+                        priority=int(primary.get("importance", 3)) + 1,
+                        now=now,
+                    )
+                    created_items.append(item)
 
         return created_items
 

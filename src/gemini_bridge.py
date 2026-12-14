@@ -147,6 +147,22 @@ def build_gemini_handoff_prompt(
         else "Ôn thi Thực hành Lâm sàng (Mốc ngày 30)"
     )
     style_label = STUDY_MODES.get(study_style, STUDY_MODES["coach_chat"])
+    sched_bundle_line = ""
+    if schedule_id:
+        with storage.connect() as conn:
+            srow = conn.execute(
+                "SELECT goal, tasks_json FROM learning_schedule WHERE id = ?",
+                (schedule_id,),
+            ).fetchone()
+        if srow:
+            s_goal = str(srow["goal"] or "").strip()
+            s_tasks = json.loads(srow["tasks_json"] or "[]")
+            cluster_task = next((t for t in s_tasks if str(t).startswith("Cụm ")), "")
+            if "Gộp" in s_goal or "Lõi 20%" in s_goal:
+                sched_bundle_line = f"\n- Mục tiêu theo lịch 80/20: {s_goal}"
+                if cluster_task:
+                    sched_bundle_line += f"\n- {cluster_task} (hãy ôn chắc 20% kiến thức cốt lõi nhất cho từng bài trong cụm này)"
+
     resume_block = (
         f"- Đang học dở tới đoạn: {paused_at or current_question}\n"
         f"- Bước tiếp theo dự kiến: {next_step or 'Kiểm tra lại điểm đang dở rồi đi tiếp'}\n"
@@ -165,7 +181,7 @@ def build_gemini_handoff_prompt(
 - Bài học: {topic['title']}
 - Mục tiêu thi: {exam_label}
 - Phương pháp ưu tiên: {style_label}
-- Mã lịch học (nếu có): {schedule_id or 'Tự chọn'}
+- Mã lịch học (nếu có): {schedule_id or 'Tự chọn'}{sched_bundle_line}
 - Cách tương tác: Trò chuyện tự nhiên, thông minh, linh hoạt; được phép tạo bảng, sơ đồ Mermaid, hoặc ảnh minh họa bất cứ lúc nào học viên cần; nếu học viên hỏi câu phụ hãy giải thích thẳng và dễ hiểu trước rồi mới gợi mở; khi kiểm tra chỉ hỏi 1 câu rõ ràng và chờ trả lời. Luôn gắn nhãn [SOURCE], [SUPPLEMENT], [INFERENCE], hoặc [UNCERTAIN].
 
 === TRÍ NHỚ 4 TẦNG CỦA HỌC VIÊN ===

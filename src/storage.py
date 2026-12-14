@@ -30,6 +30,8 @@ BACKUP_TABLES = [
     "quiz_results",
     "learning_schedule",
     "review_schedule",
+    "conversations",
+    "messages",
 ]
 
 
@@ -284,6 +286,36 @@ class HybridStorage:
                     status TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    subject_id TEXT NOT NULL,
+                    topic_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    active_mode TEXT NOT NULL DEFAULT 'chat',
+                    study_style TEXT NOT NULL DEFAULT 'coach_chat',
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    is_archived INTEGER NOT NULL DEFAULT 0,
+                    checkpoint_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'chat',
+                    content TEXT NOT NULL,
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
+                    citations_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_conv_time
+                ON messages(conversation_id, created_at ASC);
                 """
             )
 
@@ -733,7 +765,16 @@ class HybridStorage:
 
     def is_pristine_seed(self) -> bool:
         """Return True if database only contains initial seed rows and no user study/topic data."""
-        user_tables = ("topics", "study_sessions", "episodic_memory", "semantic_memory", "learning_schedule", "quiz_results")
+        user_tables = (
+            "topics",
+            "study_sessions",
+            "episodic_memory",
+            "semantic_memory",
+            "learning_schedule",
+            "quiz_results",
+            "conversations",
+            "messages",
+        )
         with self.connect() as conn:
             for tbl in user_tables:
                 cnt = conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"]

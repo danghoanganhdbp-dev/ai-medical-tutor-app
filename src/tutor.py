@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Optional, Protocol
+import time
+from typing import Any, Dict, Iterable, List, Optional, Protocol
 
 from src.constitution import (
     AGENT_CONSTITUTION,
@@ -44,31 +45,109 @@ def _translate_gemini_error(exc: Exception, model: str) -> str:
 
 
 class GeminiLLMClient:
-    """Official google-genai client using Gemini free-tier-friendly model."""
+    """Official google-genai client with fast streaming, retry, and Nano Banana image support."""
 
-    def __init__(self, api_key: str, model: str = "gemini-3.5-flash-lite") -> None:
+    def __init__(self, api_key: str, model: str = "gemini-3.5-flash") -> None:
         self.api_key = api_key
         self.model = model
 
-    def generate(self, system_prompt: str, user_prompt: str) -> str:
+    def _build_config(self, types: Any, system_prompt: str, temperature: float, deep_thinking: bool) -> Any:
+        kwargs: Dict[str, Any] = {
+            "system_instruction": system_prompt,
+            "temperature": temperature,
+        }
+        # Only disable thinking budget for flash models that support it cleanly
+        if not deep_thinking and "lite" not in (self.model or "").lower():
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        return types.GenerateContentConfig(**kwargs)
+
+    def generate(self, system_prompt: str, user_prompt: Any, deep_thinking: bool = False) -> str:
         if not self.api_key:
             raise TutorAIError("Chưa cấu hình Gemini API Key. Hãy vào mục **7. Knowledge Base** để nhập key miễn phí.")
-        try:
-            from google import genai
-            from google.genai import types
+        from google import genai
+        from google.genai import types
 
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                client = genai.Client(api_key=self.api_key)
+                response = client.models.generate_content(
+                    model=self.model,
+                    contents=user_prompt,
+                    config=self._build_config(types, system_prompt, 0.4, deep_thinking),
+                )
+                return (response.text or "").strip()
+            except Exception as exc:
+                last_exc = exc
+                low = str(exc).lower()
+                if attempt == 0 and any(k in low for k in ("timeout", "timed out", "connection", "503", "unavailable")):
+                    time.sleep(1.2)
+                    continue
+                break
+        raise TutorAIError(_translate_gemini_error(last_exc or RuntimeError("Unknown error"), self.model))
+
+    def generate_stream(
+        self,
+        system_prompt: str,
+        contents: Any,
+        deep_thinking: bool = False,
+    ) -> Iterable[str]:
+        """Stream text tokens immediately (TTFT ~1s on gemini-3.5-flash)."""
+        if not self.api_key:
+            raise TutorAIError("Chưa cấu hình Gemini API Key. Hãy vào mục **7. Knowledge Base** để nhập key miễn phí.")
+        from google import genai
+        from google.genai import types
+
+        try:
             client = genai.Client(api_key=self.api_key)
-            response = client.models.generate_content(
+            stream = client.models.generate_content_stream(
                 model=self.model,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=0.4,
-                ),
+                contents=contents,
+                config=self._build_config(types, system_prompt, 0.5, deep_thinking),
             )
-            return (response.text or "").strip()
+            for chunk in stream:
+                txt = getattr(chunk, "text", None)
+                if txt:
+                    yield txt
         except Exception as exc:
             raise TutorAIError(_translate_gemini_error(exc, self.model)) from exc
+
+    def generate_image_nano_banana(self, prompt: str) -> Dict[str, Any]:
+        """Try generating an educational medical image via Gemini Nano Banana; gracefully report 429 Free Tier quota=0."""
+        if not self.api_key:
+            return {"status": "no_key", "message": "Chưa cấu hình Gemini API Key."}
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=self.api_key)
+        last_err = ""
+        for img_model in ("gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"):
+            try:
+                resp = client.models.generate_content(
+                    model=img_model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(response_modalities=["IMAGE", "TEXT"]),
+                )
+                for part in resp.candidates[0].content.parts:
+                    inline = getattr(part, "inline_data", None)
+                    if inline and getattr(inline, "data", None):
+                        return {
+                            "status": "ok",
+                            "model": img_model,
+                            "bytes": inline.data,
+                            "mime_type": getattr(inline, "mime_type", "image/png"),
+                        }
+            except Exception as exc:
+                last_err = str(exc)
+                if "429" in last_err or "resource_exhausted" in last_err.lower() or "quota" in last_err.lower():
+                    return {
+                        "status": "quota_exceeded",
+                        "message": "API Key hiện tại đang ở gói miễn phí (hạn mức tạo ảnh Nano Banana = 0). Hệ thống sẽ dùng sơ đồ minh họa SVG/Mermaid miễn phí thay thế.",
+                    }
+        return {
+            "status": "unavailable",
+            "message": f"Không thể tạo ảnh qua Nano Banana lúc này ({last_err[:120]}).",
+        }
 
     def test_connection(self) -> tuple[bool, str]:
         """Verify live Gemini API key and selected model availability."""

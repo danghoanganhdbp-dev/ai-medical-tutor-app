@@ -86,6 +86,40 @@ class KnowledgeEngine:
         self.knowledge_dir = Path(knowledge_dir)
         self.knowledge_dir.mkdir(parents=True, exist_ok=True)
         self._chunks_by_subject: Dict[str, List[KnowledgeChunk]] = {}
+        self._index_by_subject: Dict[str, Dict[str, Any]] = {}
+
+    def _build_ram_index(self, subject_id: str, chunks: List[KnowledgeChunk]) -> None:
+        """Build in-memory inverted index once so search() runs in milliseconds."""
+        postings: Dict[str, List[tuple[int, int]]] = {}
+        doc_freq: Dict[str, int] = {}
+        for idx, ch in enumerate(chunks):
+            toks = _tokenize(f"{ch.heading} {ch.heading} {ch.content}")
+            if not toks:
+                continue
+            tf_counts: Dict[str, int] = {}
+            for t in toks:
+                tf_counts[t] = tf_counts.get(t, 0) + 1
+            for term, tf in tf_counts.items():
+                postings.setdefault(term, []).append((idx, tf))
+                doc_freq[term] = doc_freq.get(term, 0) + 1
+        self._chunks_by_subject[subject_id] = chunks
+        self._index_by_subject[subject_id] = {
+            "total_docs": len(chunks),
+            "postings": postings,
+            "doc_freq": doc_freq,
+        }
+
+    def load_ram_index_only(self, subject_id: str) -> int:
+        """Load Markdown chunks into RAM index without writing SQLite (fast startup)."""
+        sdir = self.get_subject_dir(subject_id)
+        md_files = sorted(sdir.rglob("*.md"))
+        chunks: List[KnowledgeChunk] = []
+        for md_file in md_files:
+            text = md_file.read_text(encoding="utf-8", errors="replace")
+            rel_path = str(md_file.relative_to(self.knowledge_dir)).replace("\\", "/")
+            chunks.extend(split_markdown_chunks(text, rel_path, subject_id))
+        self._build_ram_index(subject_id, chunks)
+        return len(chunks)
 
     def get_subject_dir(self, subject_id: str) -> Path:
         sdir = self.knowledge_dir / subject_id
@@ -93,15 +127,18 @@ class KnowledgeEngine:
         return sdir
 
     def sync_local_markdown(self, subject_id: str) -> Dict[str, Any]:
-        """Scan knowledge_base/<subject_id>/*.md (read-only), index chunks, and register topics."""
+        """Scan knowledge_base/<subject_id>/*.md (read-only), index chunks, and register topics in 1 transaction."""
         sdir = self.get_subject_dir(subject_id)
         md_files = sorted(sdir.rglob("*.md"))
         chunks: List[KnowledgeChunk] = []
         now = utc_now_iso()
         indexed_files = 0
 
-        topics_to_upsert: List[tuple[str, str]] = []
         with self.storage.connect() as conn:
+            existing_topics = {
+                r["title"]: r["id"]
+                for r in conn.execute("SELECT id, title FROM topics WHERE subject_id = ?", (subject_id,)).fetchall()
+            }
             for md_file in md_files:
                 text = md_file.read_text(encoding="utf-8", errors="replace")
                 rel_path = str(md_file.relative_to(self.knowledge_dir)).replace("\\", "/")
@@ -121,20 +158,27 @@ class KnowledgeEngine:
                     (new_id("src"), subject_id, rel_path, title, sha, now, now),
                 )
 
+                if title in existing_topics:
+                    conn.execute(
+                        "UPDATE topics SET source_type = 'github_md', source_ref = ?, updated_at = ? WHERE id = ?",
+                        (rel_path, now, existing_topics[title]),
+                    )
+                else:
+                    tid = new_id("top")
+                    conn.execute(
+                        """
+                        INSERT INTO topics (id, subject_id, title, source_type, source_ref, difficulty_level, importance, created_at, updated_at)
+                        VALUES (?, ?, ?, 'github_md', ?, 2, 3, ?, ?)
+                        """,
+                        (tid, subject_id, title, rel_path, now, now),
+                    )
+                    existing_topics[title] = tid
+
                 file_chunks = split_markdown_chunks(text, rel_path, subject_id)
                 chunks.extend(file_chunks)
                 indexed_files += 1
-                topics_to_upsert.append((title, rel_path))
 
-        for title, rel_path in topics_to_upsert:
-            self.storage.upsert_topic(
-                subject_id=subject_id,
-                title=title,
-                source_type="github_md",
-                source_ref=rel_path,
-            )
-
-        self._chunks_by_subject[subject_id] = chunks
+        self._build_ram_index(subject_id, chunks)
         return {
             "subject_id": subject_id,
             "files_indexed": indexed_files,
@@ -252,9 +296,9 @@ class KnowledgeEngine:
             return [dict(r) for r in rows]
 
     def search(self, subject_id: str, query: str, top_k: int = 4) -> List[KnowledgeChunk]:
-        """Lightweight TF-IDF-style search over local Markdown chunks with SOURCE attribution."""
-        if subject_id not in self._chunks_by_subject:
-            self.sync_local_markdown(subject_id)
+        """Fast in-memory inverted-index TF-IDF search over Markdown chunks with SOURCE attribution."""
+        if subject_id not in self._index_by_subject:
+            self.load_ram_index_only(subject_id)
 
         chunks = self._chunks_by_subject.get(subject_id, [])
         if not chunks:
@@ -264,38 +308,29 @@ class KnowledgeEngine:
         if not q_tokens:
             return chunks[:top_k]
 
-        total_docs = len(chunks)
-        doc_freq: Dict[str, int] = {}
-        chunk_tokens: List[List[str]] = []
-        for ch in chunks:
-            toks = _tokenize(f"{ch.heading} {ch.heading} {ch.content}")
-            chunk_tokens.append(toks)
-            for t in set(toks):
-                doc_freq[t] = doc_freq.get(t, 0) + 1
+        idx_data = self._index_by_subject[subject_id]
+        total_docs = idx_data["total_docs"]
+        postings = idx_data["postings"]
+        doc_freq = idx_data["doc_freq"]
 
-        scored: List[KnowledgeChunk] = []
-        for ch, toks in zip(chunks, chunk_tokens):
-            if not toks:
+        scores_by_chunk: Dict[int, float] = {}
+        for qt in q_tokens:
+            df = doc_freq.get(qt, 0)
+            if df == 0:
                 continue
-            tf_counts: Dict[str, int] = {}
-            for t in toks:
-                tf_counts[t] = tf_counts.get(t, 0) + 1
-            score = 0.0
-            for qt in q_tokens:
-                if qt in tf_counts:
-                    idf = math.log((total_docs + 1) / (doc_freq.get(qt, 0) + 1)) + 1.0
-                    score += (1.0 + math.log(tf_counts[qt])) * idf
-            if score > 0:
-                scored.append(
-                    KnowledgeChunk(
-                        subject_id=ch.subject_id,
-                        file_path=ch.file_path,
-                        heading=ch.heading,
-                        content=ch.content,
-                        score=round(score, 4),
-                        source_tag="SOURCE",
-                    )
-                )
+            idf = math.log((total_docs + 1) / (df + 1)) + 1.0
+            for chunk_idx, tf in postings.get(qt, ()):
+                scores_by_chunk[chunk_idx] = scores_by_chunk.get(chunk_idx, 0.0) + (1.0 + math.log(tf)) * idf
 
-        scored.sort(key=lambda c: c.score, reverse=True)
-        return scored[:top_k]
+        top_indices = sorted(scores_by_chunk.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+        return [
+            KnowledgeChunk(
+                subject_id=chunks[i].subject_id,
+                file_path=chunks[i].file_path,
+                heading=chunks[i].heading,
+                content=chunks[i].content,
+                score=round(sc, 4),
+                source_tag="SOURCE",
+            )
+            for i, sc in top_indices
+        ]

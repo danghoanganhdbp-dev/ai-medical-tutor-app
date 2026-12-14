@@ -11,11 +11,10 @@ from dotenv import dotenv_values, load_dotenv
 
 
 SECRET_KEYS = ("GEMINI_API_KEY", "GITHUB_TOKEN")
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
 SUPPORTED_GEMINI_MODELS = (
-    "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
-    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
 )
 
 

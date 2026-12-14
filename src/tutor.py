@@ -87,6 +87,55 @@ class RuleBasedFallbackClient:
     """Offline fallback coach when Gemini API key is not configured yet."""
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:
+        if "PARETO_80_20_JSON" in user_prompt:
+            topic_m = re.search(r"CHỦ ĐỀ:\s*(.+)", user_prompt)
+            topic = topic_m.group(1).strip() if topic_m else "Ngoại khoa"
+            return json.dumps(
+                {
+                    "core_20": [
+                        f"[SOURCE] Định nghĩa & cơ chế bệnh sinh cốt lõi của {topic}.",
+                        "[INFERENCE] 3 triệu chứng cơ năng/thực thể đặc trưng giúp nhận diện nhanh trong đề thi.",
+                        "[INFERENCE] Cận lâm sàng chọn lọc có giá trị khẳng định & nguyên tắc xử trí ban đầu sống còn.",
+                    ],
+                    "expand_80": [
+                        "[SUPPLEMENT] Các thể lâm sàng ít gặp, biến chứng muộn và chẩn đoán phân biệt nâng cao.",
+                        "[INFERENCE] Biến đổi xử trí theo đối tượng đặc biệt (trẻ em, người cao tuổi, thai phụ).",
+                    ],
+                    "mermaid_diagram": (
+                        f"flowchart TD\n"
+                        f'  A["{topic} (Nguyên nhân / Cơ chế)"] --> B["Triệu chứng đặc trưng"]\n'
+                        f'  B --> C["Cận lâm sàng khẳng định"]\n'
+                        f'  C --> D["Chẩn đoán & Xử trí cốt lõi"]'
+                    ),
+                },
+                ensure_ascii=False,
+            )
+
+        if "CONVERSATIONAL_TURN" in user_prompt:
+            if "IS_SIDE_QUESTION: True" in user_prompt:
+                return (
+                    "[INFERENCE] Đây là một câu hỏi rất hay. Về bản chất, triệu chứng xuất hiện do chuỗi rối loạn cơ chế tại chỗ trước khi gây phản ứng toàn thân.\n\n"
+                    "```mermaid\n"
+                    "flowchart LR\n"
+                    '  A["Tổn thương khởi phát"] --> B["Đáp ứng tạng / tại chỗ"]\n'
+                    '  B --> C["Biểu hiện thực thể điển hình"]\n'
+                    "```\n\n"
+                    "Bây giờ bạn thử áp dụng ý vừa rồi: nếu bệnh nhân có thêm dấu hiệu phản ứng thành bụng, điều đó cho thấy quá trình bệnh đã tiến triển đến bước nào?"
+                )
+            return json.dumps(
+                {
+                    "reply": "[INFERENCE] Hướng suy luận của bạn đã chạm đúng điểm mấu chốt về cơ chế. Tuy nhiên để chắc điểm thi, bạn cần nêu rõ thêm dấu hiệu thực thể đặc hiệu đi kèm.\n\nTheo bạn, xét nghiệm cận lâm sàng đầu tay nào giúp xác nhận nhận định này?",
+                    "is_correct": True,
+                    "score": 7.5,
+                    "classification": "Hiểu nhưng chưa chắc",
+                    "error_type": "",
+                    "error_reason": "",
+                    "error_signature": "",
+                    "next_question": "Theo bạn, xét nghiệm cận lâm sàng đầu tay nào giúp xác nhận nhận định này?",
+                },
+                ensure_ascii=False,
+            )
+
         if "GENERATE_MCQ_JSON" in user_prompt:
             topic_m = re.search(r"CHỦ ĐỀ:\s*(.+)", user_prompt)
             topic = topic_m.group(1).strip() if topic_m else "Ngoại khoa"
@@ -263,6 +312,7 @@ class AITutorOrchestrator:
         subject_id: str,
         topic_id: str,
         exam_mode: str = "theory_mcq",
+        study_mode: str = "coach_chat",
         resume_checkpoint: bool = True,
     ) -> Dict[str, Any]:
         """Start a topic with Active Recall or restore exact checkpoint state (TEST 1 & TEST 9)."""
@@ -298,15 +348,25 @@ class AITutorOrchestrator:
             exam_mode=exam_mode,
             adaptive_profile=profile,
             memory_brief=memory_brief,
+            study_mode=study_mode,
         )
 
         rag_ctx = self._format_rag_context(chunks)
+        mode_prompt_hint = {
+            "pareto_80_20": "Áp dụng 80/20: trước hết kiểm tra xem học viên nhớ được gì trong 20% kiến thức lõi quan trọng nhất của bài này.",
+            "visual_diagram": "Mở đầu bằng 1 sơ đồ Mermaid tóm tắt khung tư duy (chưa lộ đáp án chi tiết), rồi đặt 1 câu hỏi gợi mở.",
+            "feynman_reverse": "Đảo vai Feynman: mời học viên giảng lại ngắn gọn chủ đề này như đang giải thích cho đàn em, để bạn tìm lỗ hổng.",
+            "clinical_roleplay": "Đóng vai ca bệnh lâm sàng mới vào viện với lý do vào viện ban đầu, mời học viên hỏi bệnh & khám.",
+            "rapid_traps": "Đưa 1 tình huống dễ nhầm lẫn để luyện phản xạ chẩn đoán phân biệt nhanh.",
+        }.get(
+            study_mode,
+            "Đặt ĐÚNG 1 câu hỏi kiểm tra khả năng tự nhớ hoặc cơ chế bệnh sinh tự nhiên, TUYỆT ĐỐI KHÔNG đưa đáp án ngay.",
+        )
+
         user_prompt = (
             f"CHỦ ĐỀ: {topic['title']}\n"
             f"TÀI LIỆU THAM KHẢO (chỉ dùng để đối chiếu, không sao chép nguyên văn cho học viên):\n{rag_ctx}\n\n"
-            "NHIỆM VỤ: Bắt đầu buổi học theo RULE 1 & RULE 2 (Active Recall First). "
-            "Đặt ĐÚNG 1 câu hỏi kiểm tra khả năng tự nhớ hoặc cơ chế bệnh sinh ở mức độ phù hợp với hồ sơ thích ứng, "
-            "TUYỆT ĐỐI KHÔNG đưa đáp án ngay. Chờ học viên trả lời."
+            f"NHIỆM VỤ: Bắt đầu buổi học theo RULE 1 & RULE 2 (Active Recall First). {mode_prompt_hint} Chờ học viên trả lời."
         )
 
         question = self.llm_client.generate(sys_prompt, user_prompt)
@@ -771,4 +831,294 @@ class AITutorOrchestrator:
             "score_10": score_10,
             "semantic_state": sem_after,
             "details": details,
+        }
+
+    @staticmethod
+    def _is_learner_question(text: str) -> bool:
+        """Detect when the learner is asking a clarifying/side question or requesting a visual/expansion."""
+        low = (text or "").strip().lower()
+        if not low:
+            return False
+        if "?" in low:
+            return True
+        cues = (
+            "tại sao",
+            "vì sao",
+            "là gì",
+            "như thế nào",
+            "giải thích",
+            "chưa hiểu",
+            "không hiểu",
+            "khác nhau",
+            "phân biệt giúp",
+            "vẽ sơ đồ",
+            "sơ đồ",
+            "minh họa",
+            "ví dụ",
+            "mở rộng",
+            "80%",
+            "cho hỏi",
+        )
+        return any(c in low for c in cues)
+
+    def conversational_turn(
+        self,
+        session_id: str,
+        subject_id: str,
+        topic_id: str,
+        user_message: str,
+        exam_mode: str = "theory_mcq",
+        study_mode: str = "coach_chat",
+        external_excerpt: str = "",
+    ) -> Dict[str, Any]:
+        """Flexible conversational tutor turn: answers side questions & draws diagrams naturally without rigid scoring dumps."""
+        topics = {t["id"]: t for t in self.storage.list_topics(subject_id)}
+        topic = topics.get(topic_id, {"id": topic_id, "title": topic_id, "source_type": "github_md"})
+        wm = self.memory.get_working_memory(session_id) or {}
+        prev_chk = self.memory.get_latest_checkpoint(subject_id, topic_id)
+        history = list(prev_chk.get("state", {}).get("history", [])) if prev_chk else []
+
+        query = f"{topic['title']} {user_message[:140]}"
+        chunks = self.knowledge.search(subject_id, query, top_k=3)
+        rag_ctx = self._format_rag_context(chunks)
+        if external_excerpt.strip():
+            rag_ctx += f"\n\n[ĐOẠN ĐỀ CƯƠNG NGOÀI]\n{external_excerpt.strip()[:1200]}"
+
+        profile = self.compute_adaptive_profile(subject_id, topic_id)
+        memory_brief = self.memory.build_memory_brief(subject_id, topic_id)
+        subject_map = {s["id"]: s["name"] for s in self.storage.list_subjects()}
+        sys_prompt = build_tutor_system_prompt(
+            subject_name=subject_map.get(subject_id, subject_id),
+            topic_title=topic["title"],
+            source_type=topic.get("source_type", "github_md"),
+            exam_mode=exam_mode,
+            adaptive_profile=profile,
+            memory_brief=memory_brief,
+            study_mode=study_mode,
+        )
+
+        recent_dialogue = "\n".join(
+            f"- {'Gia sư' if m['role'] == 'assistant' else 'Học viên'}: {m['content'][:350]}"
+            for m in history[-6:]
+        )
+        is_side_q = self._is_learner_question(user_message) or study_mode == "visual_diagram"
+
+        if is_side_q:
+            prompt = (
+                f"CONVERSATIONAL_TURN\nIS_SIDE_QUESTION: True\n"
+                f"CHỦ ĐỀ: {topic['title']}\n"
+                f"HỘI THOẠI GẦN ĐÂY:\n{recent_dialogue}\n\n"
+                f"TIN NHẮN / CÂU HỎI CỦA HỌC VIÊN: {user_message}\n"
+                f"TÀI LIỆU ĐỐI CHIẾU:\n{rag_ctx}\n\n"
+                "NHIỆM VỤ: Học viên đang hỏi chỗ chưa hiểu, hỏi thêm hoặc xin sơ đồ minh họa. "
+                "Hãy trả lời TRỰC TIẾP, DỄ HIỂU, tự nhiên như chatbot gia sư (kèm sơ đồ ```mermaid nếu giúp hình dung cơ chế/lưu đồ tốt hơn), "
+                "KHÔNG chấm điểm hay chê học viên sai. Cuối câu trả lời đặt 1 câu hỏi gợi mở tự nhiên để nối tiếp tư duy."
+            )
+            reply_text = self.llm_client.generate(sys_prompt, prompt)
+            next_q = wm.get("current_question", "")
+            # Do NOT record side questions as failed exam answers
+            history.append({"role": "user", "content": user_message})
+            history.append({"role": "assistant", "content": reply_text})
+            self.memory.save_working_memory(
+                session_id=session_id,
+                subject_id=subject_id,
+                topic_id=topic_id,
+                goal=wm.get("goal", f"Học {topic['title']}"),
+                current_question=next_q or reply_text[-220:],
+                last_answer=user_message,
+                progress_pct=float(wm.get("progress_pct", 15.0)),
+            )
+            self.memory.save_checkpoint(
+                subject_id=subject_id,
+                topic_id=topic_id,
+                session_id=session_id,
+                state={
+                    "topic_title": topic["title"],
+                    "exam_mode": exam_mode,
+                    "current_question": next_q or reply_text[-220:],
+                    "history": history[-20:],
+                },
+            )
+            return {
+                "kind": "clarification",
+                "tutor_reply": reply_text,
+                "adaptive_profile": profile,
+                "citations": [f"[SOURCE] {c.file_path} ({c.heading})" for c in chunks],
+            }
+
+        # Learner is answering a prompt, teaching back (Feynman), or acting in a clinical case
+        prompt = (
+            f"CONVERSATIONAL_TURN\nIS_SIDE_QUESTION: False\n"
+            f"CHỦ ĐỀ: {topic['title']}\n"
+            f"HỘI THOẠI GẦN ĐÂY:\n{recent_dialogue}\n\n"
+            f"PHẢN HỒI CỦA HỌC VIÊN: {user_message}\n"
+            f"TÀI LIỆU ĐỐI CHIẾU:\n{rag_ctx}\n\n"
+            "NHIỆM VỤ: Phản hồi tự nhiên, gần gũi như một gia sư giỏi (tránh liệt kê khuôn mẫu lặp đi lặp lại). "
+            "Nếu hợp lý, có thể vẽ 1 sơ đồ ```mermaid nhỏ để chốt cơ chế. "
+            "Trả về DUY NHẤT một JSON object hợp lệ:\n"
+            "{\n"
+            '  "reply": "<toàn bộ tin nhắn phản hồi tự nhiên gửi học viên, kết thúc bằng 1 câu hỏi/tình huống tiếp theo>",\n'
+            '  "is_correct": <true/false>,\n'
+            '  "score": <số 0-10>,\n'
+            '  "classification": "<Đã nắm vững | Hiểu nhưng chưa chắc | Nhớ chưa chính xác | Chưa hiểu bản chất | Chưa thể vận dụng>",\n'
+            '  "error_type": "<loại lỗi ngắn nếu có, rỗng nếu đúng>",\n'
+            '  "error_reason": "<nguyên nhân lỗi nếu có>",\n'
+            '  "error_signature": "<mã ngắn không dấu nếu có lỗi>",\n'
+            '  "next_question": "<câu hỏi tiếp theo>"\n'
+            "}"
+        )
+        raw = self.llm_client.generate(sys_prompt, prompt)
+        parsed = _extract_json_block(raw)
+        if not parsed or "reply" not in parsed:
+            reply_text = raw
+            score = 7.0
+            is_correct = True
+            err_type = ""
+            err_reason = ""
+            err_sig = ""
+            next_q = raw[-200:]
+        else:
+            reply_text = str(parsed["reply"]).strip()
+            score = float(parsed.get("score", 6.5))
+            is_correct = bool(parsed.get("is_correct", score >= 6.5))
+            err_type = str(parsed.get("error_type", ""))
+            err_reason = str(parsed.get("error_reason", ""))
+            err_sig = str(parsed.get("error_signature", ""))
+            next_q = str(parsed.get("next_question", reply_text[-200:]))
+
+        current_q = wm.get("current_question", topic["title"])
+        self.memory.record_episode(
+            session_id=session_id,
+            subject_id=subject_id,
+            topic_id=topic_id,
+            question=current_q,
+            user_answer=user_message,
+            evaluation=parsed or {"reply": reply_text},
+            is_correct=is_correct,
+            error_type=err_type,
+            error_reason=err_reason,
+            error_signature=err_sig,
+        )
+        self.memory.update_semantic_from_assessment(
+            subject_id=subject_id,
+            topic_id=topic_id,
+            understanding_score=score,
+            retrieval_score=score,
+            explanation_score=score,
+            application_score=score if exam_mode == "practical_case" else max(5.0, score - 0.5),
+            passed_verification=is_correct and score >= 6.5,
+            weak_points=[err_type] if not is_correct and err_type else [],
+        )
+        self.memory.record_procedural_observation(
+            subject_id=subject_id,
+            pattern_key=study_mode,
+            effective_method=study_mode if is_correct else "",
+            ineffective_method="" if is_correct else f"Cần hỗ trợ thêm ở {study_mode}",
+            thinking_error_pattern=err_type if not is_correct else "",
+            hint_needed=1 if is_correct and score >= 8.0 else 3 if not is_correct else 2,
+        )
+        with self.storage.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO quiz_results (id, session_id, subject_id, topic_id, question, user_answer, score, classification, feedback, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id("qz"),
+                    session_id,
+                    subject_id,
+                    topic_id,
+                    current_q,
+                    user_message,
+                    score,
+                    str((parsed or {}).get("classification", "Hiểu nhưng chưa chắc")),
+                    reply_text[:400],
+                    utc_now_iso(),
+                    utc_now_iso(),
+                ),
+            )
+
+        history.append({"role": "user", "content": user_message})
+        history.append({"role": "assistant", "content": reply_text})
+        self.memory.save_working_memory(
+            session_id=session_id,
+            subject_id=subject_id,
+            topic_id=topic_id,
+            goal=wm.get("goal", f"Học {topic['title']}"),
+            current_question=next_q,
+            last_answer=user_message,
+            progress_pct=min(100.0, float(wm.get("progress_pct", 10.0)) + 15.0),
+        )
+        self.memory.save_checkpoint(
+            subject_id=subject_id,
+            topic_id=topic_id,
+            session_id=session_id,
+            state={
+                "topic_title": topic["title"],
+                "exam_mode": exam_mode,
+                "current_question": next_q,
+                "last_answer": user_message,
+                "history": history[-20:],
+            },
+        )
+        return {
+            "kind": "assessment",
+            "score": score,
+            "is_correct": is_correct,
+            "tutor_reply": reply_text,
+            "adaptive_profile": self.compute_adaptive_profile(subject_id, topic_id),
+            "citations": [f"[SOURCE] {c.file_path} ({c.heading})" for c in chunks],
+        }
+
+    def generate_pareto_80_20(
+        self,
+        subject_id: str,
+        topic_id: str,
+        exam_mode: str = "theory_mcq",
+    ) -> Dict[str, Any]:
+        """Extract the 20% highest-yield core knowledge, 80% expansion roadmap, and a visual Mermaid map."""
+        topics = {t["id"]: t for t in self.storage.list_topics(subject_id)}
+        topic = topics.get(topic_id)
+        if not topic:
+            raise ValueError(f"Không tìm thấy chủ đề: {topic_id}")
+
+        chunks = self.knowledge.search(subject_id, topic["title"], top_k=4)
+        rag_ctx = self._format_rag_context(chunks)
+        profile = self.compute_adaptive_profile(subject_id, topic_id)
+        memory_brief = self.memory.build_memory_brief(subject_id, topic_id)
+        subject_map = {s["id"]: s["name"] for s in self.storage.list_subjects()}
+        sys_prompt = build_tutor_system_prompt(
+            subject_name=subject_map.get(subject_id, subject_id),
+            topic_title=topic["title"],
+            source_type=topic.get("source_type", "github_md"),
+            exam_mode=exam_mode,
+            adaptive_profile=profile,
+            memory_brief=memory_brief,
+            study_mode="pareto_80_20",
+        )
+
+        prompt = (
+            f"PARETO_80_20_JSON\n"
+            f"CHỦ ĐỀ: {topic['title']}\n"
+            f"TÀI LIỆU THAM KHẢO:\n{rag_ctx}\n\n"
+            "NHIỆM VỤ: Áp dụng quy tắc 80/20 để giúp học viên nắm chắc 20% cốt lõi sống còn trước rồi mới mở rộng 80% sau. "
+            "Trả về DUY NHẤT một JSON object hợp lệ:\n"
+            "{\n"
+            '  "core_20": ["<3-5 gạch đầu dòng 20% kiến thức hay ra thi nhất, kèm [SOURCE]/[INFERENCE]>"],\n'
+            '  "expand_80": ["<3-4 gạch đầu dòng 80% kiến thức mở rộng, thể hiếm, biến chứng để đạt điểm cao>"],\n'
+            '  "mermaid_diagram": "<sơ đồ flowchart TD bằng Mermaid minh họa cơ chế/lưu đồ chẩn đoán, bọc nhãn có ngoặc trong dấu ngoặc kép>"\n'
+            "}"
+        )
+        raw = self.llm_client.generate(sys_prompt, prompt)
+        parsed = _extract_json_block(raw)
+        if not parsed or "core_20" not in parsed:
+            fallback_raw = RuleBasedFallbackClient().generate(sys_prompt, prompt)
+            parsed = _extract_json_block(fallback_raw) or {}
+
+        return {
+            "topic": topic,
+            "core_20": list(parsed.get("core_20", [])),
+            "expand_80": list(parsed.get("expand_80", [])),
+            "mermaid_diagram": str(parsed.get("mermaid_diagram", "")).strip(),
+            "citations": [f"[SOURCE] {c.file_path} ({c.heading})" for c in chunks],
         }

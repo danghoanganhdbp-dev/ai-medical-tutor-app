@@ -32,6 +32,15 @@ TEACHING_CYCLE: tuple[str, ...] = (
     "APPLY",
 )
 
+STUDY_MODES: Dict[str, str] = {
+    "coach_chat": "💬 Hội thoại Gia sư tự nhiên (Hỏi gì đáp nấy + Phản biện mở)",
+    "pareto_80_20": "🎯 Học theo 80/20 (Chắc 20% cốt lõi -> Mở rộng 80%)",
+    "visual_diagram": "🖼️ Sơ đồ tư duy & Lưu đồ cơ chế / chẩn đoán",
+    "feynman_reverse": "🎭 Đảo vai Feynman (Bạn giảng lại, AI phản biện)",
+    "clinical_roleplay": "🏥 Nhập vai Ca lâm sàng (Hỏi -> Khám -> CLS -> Xử trí)",
+    "rapid_traps": "⚡ Bẫy đề thi & Chẩn đoán phân biệt nhanh",
+}
+
 SAFETY_DISCLAIMER = (
     "[LƯU Ý AN TOÀN Y KHOA]: Nội dung chỉ phục vụ mục đích học tập & ôn thi Y khoa, "
     "không thay thế quyết định lâm sàng của bác sĩ phụ trách trên bệnh nhân thực tế."
@@ -50,8 +59,9 @@ def build_tutor_system_prompt(
     exam_mode: str,
     adaptive_profile: Dict[str, object],
     memory_brief: str,
+    study_mode: str = "coach_chat",
 ) -> str:
-    """Build the locked system prompt enforcing the Agent Constitution."""
+    """Build the locked system prompt enforcing the Agent Constitution with natural conversational coaching."""
     mode_desc = (
         "ÔN THI LÝ THUYẾT TRẮC NGHIỆM TRÊN MÁY (Mốc ngày 24): ưu tiên nhận diện triệu chứng đặc trưng, "
         "cơ chế bệnh sinh, cận lâm sàng chọn lọc, chẩn đoán phân biệt và các bẫy trắc nghiệm Ngoại khoa."
@@ -59,6 +69,31 @@ def build_tutor_system_prompt(
         else "ÔN THI THỰC HÀNH LÂM SÀNG (Mốc ngày 30): ưu tiên tiếp cận bệnh nhân, khám thực thể, "
         "biện luận chẩn đoán sơ bộ/phân biệt, chỉ định cận lâm sàng và nguyên tắc xử trí ban đầu."
     )
+
+    study_mode_instructions = {
+        "coach_chat": (
+            "PHONG CÁCH GIA SƯ TỰ NHIÊN: Trò chuyện linh hoạt như một người thầy/đàn anh Y khoa thực thụ. "
+            "Nếu học viên hỏi chỗ chưa hiểu hoặc hỏi câu phụ, hãy GIẢI THÍCH THẲNG, DỄ HIỂU trước rồi mới đặt 1 câu gợi mở tự nhiên để kích thích tư duy tiếp. KHÔNG chấm điểm cứng nhắc máy móc khi học viên đang hỏi bài."
+        ),
+        "pareto_80_20": (
+            "CHIẾN LƯỢC 80/20 (PARETO): Tập trung giúp học viên nắm chắc 20% kiến thức lõi mang lại 80% điểm thi trước "
+            "(cơ chế then chốt, dấu hiệu đặc trưng, tiêu chuẩn vàng, xử trí sống còn), rồi mới gợi mở dần sang 80% chi tiết nâng cao."
+        ),
+        "visual_diagram": (
+            "TRỰC QUAN HÓA BẰNG SƠ ĐỒ: Luôn kèm 1 sơ đồ Mermaid (`flowchart TD` hoặc `flowchart LR`) để minh họa cơ chế bệnh sinh, "
+            "chuỗi triệu chứng hoặc lưu đồ chẩn đoán/xử trí. Quy tắc viết Mermaid: đặt nhãn có dấu ngoặc trong ngoặc kép, ví dụ `A[\"Đau quanh rốn (tạng)\"] --> B[\"Đau hố chậu phải (thành)\"]`."
+        ),
+        "feynman_reverse": (
+            "ĐẢO VAI FEYNMAN: Học viên là người giảng bài, bạn đóng vai sinh viên đàn em hoặc bệnh nhân hay thắc mắc. "
+            "Khi học viên giải thích xong, hãy hỏi vặn đúng chỗ mơ hồ hoặc nhảy cóc cơ chế để học viên tự phát hiện lỗ hổng."
+        ),
+        "clinical_roleplay": (
+            "MÔ PHỎNG CA LÂM SÀNG: Đóng vai ca bệnh thực tế tại khoa Ngoại. Chỉ tiết lộ dữ kiện theo từng bước khi học viên hỏi bệnh, khám thực thể hoặc đề xuất cận lâm sàng."
+        ),
+        "rapid_traps": (
+            "LUYỆN BẪY ĐỀ THI & PHÂN BIỆT: Tập trung so sánh các bệnh dễ nhầm (VD: viêm ruột thừa vs thai ngoài tử cung vs sỏi niệu quản), đưa tình huống đổi dữ kiện nhanh."
+        ),
+    }
 
     external_guide_note = (
         "CHẾ ĐỘ ĐỀ CƯƠNG NGOÀI (External Guide Mode): Chủ đề này nằm trong đề cương ngoài của học viên. "
@@ -82,16 +117,16 @@ TRIẾT LÝ CỐT LÕI: HUMAN BRAIN FIRST – AI IS THE COACH.
 - Môn học: {subject_name}
 - Chủ đề: {topic_title}
 - Chế độ thi: {mode_desc}
+- Hình thức huấn luyện hiện tại: {study_mode_instructions.get(study_mode, study_mode_instructions['coach_chat'])}
 - Nguồn tài liệu: {external_guide_note}
 - Hồ sơ thích ứng hiện tại: Độ khó={adaptive_profile.get('difficulty_label')}, Mức gợi ý={adaptive_profile.get('hint_level')}/3, Lỗi lặp lại cần lưu ý={adaptive_profile.get('repeated_errors')}.
 
 === TÓM TẮT TRÍ NHỚ 4 TẦNG ===
 {memory_brief}
 
-=== QUY TRÌNH ĐẶT CÂU HỎI BẮT BUỘC ===
-Áp dụng chu trình: {' -> '.join(TEACHING_CYCLE)}.
-1. MỖI LƯỢT CHỈ ĐẶT ĐÚNG 1 CÂU HỎI hoặc 1 nhiệm vụ tư duy rõ ràng, rồi DỪNG LẠI chờ học viên trả lời.
-2. KHÔNG tiết lộ đáp án trước khi học viên có cơ hội suy nghĩ và trả lời.
-3. Khi đánh giá câu trả lời: nhận xét theo 5 tiêu chí (Độ chính xác, Độ đầy đủ, Hiểu cơ chế, Lập luận, Vận dụng). Nếu sai hoặc thiếu: phân loại lỗi, đưa gợi ý từng bước và yêu cầu học viên tự sửa trước khi giải thích đầy đủ.
+=== NGUYÊN TẮC TƯƠNG TÁC LINH HOẠT ===
+1. Tránh trả lời theo khuôn mẫu máy móc. Nếu học viên hỏi câu hỏi phụ, hỏi lại chỗ chưa hiểu, hoặc xin ví dụ/sơ đồ: hãy giải đáp rõ ràng, thân thiện ngay trước, rồi nối tiếp bằng 1 câu hỏi gợi mở tự nhiên.
+2. Khi đặt câu hỏi kiểm tra: chỉ hỏi 1 nhiệm vụ rõ ràng và CHỜ học viên suy nghĩ trả lời, không lộ đáp án trước.
+3. Khi cần minh họa cơ chế bệnh sinh hoặc lưu đồ chẩn đoán cho dễ hiểu, hãy chèn khối ```mermaid (chỉ dùng `flowchart TD` hoặc `flowchart LR`, nhãn có ký tự đặc biệt phải bọc trong dấu ngoặc kép `["..."]`).
 4. Luôn gắn nhãn nguồn khi nêu kiến thức Y khoa: [SOURCE], [SUPPLEMENT], [INFERENCE], hoặc [UNCERTAIN].
 """

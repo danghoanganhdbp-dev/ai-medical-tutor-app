@@ -848,3 +848,87 @@ def test_27_multidept_balanced_and_urgent_80_20_bundling(env):
     # 3. Tight window triggers Core 20% bundling
     assert any("Gộp" in it["goal"] and "Lõi 20%" in it["goal"] for it in theory_items)
     assert any(it["tasks"] and it["tasks"][0].startswith("Cụm gộp") for it in theory_items)
+
+
+def test_28_two_way_multi_device_sync_and_preferences(env, monkeypatch):
+    """TEST 28: Đồng bộ 2 chiều tự động (PC <-> iPhone) qua latest_sync.json và app_preferences (không lộ secret)."""
+    import base64
+    import time
+    from src.planner import LearningPlanner
+    from src.memory import MemoryOrchestrator
+
+    # Mock remote GitHub repo storage in memory
+    cloud_files: dict[str, bytes] = {}
+
+    class FakeResp:
+        def __init__(self, status_code, json_data=None, content=b""):
+            self.status_code = status_code
+            self._json = json_data
+            self.content = content
+            self.text = ""
+
+        def json(self):
+            return self._json
+
+    def fake_get(url, headers=None, params=None, timeout=12):
+        if "contents/backups/latest_sync.json" in url:
+            if "latest_sync.json" not in cloud_files:
+                return FakeResp(404)
+            accept = (headers or {}).get("Accept", "")
+            if "raw" in accept:
+                return FakeResp(200, content=cloud_files["latest_sync.json"])
+            return FakeResp(200, json_data={"sha": "sha_sync_1"})
+        if "contents/backups" in url:
+            return FakeResp(200, json_data=[])
+        return FakeResp(404)
+
+    def fake_put(url, headers=None, json=None, timeout=15):
+        cloud_files["latest_sync.json"] = base64.b64decode(json["content"])
+        return FakeResp(200, json_data={"content": {"name": "latest_sync.json"}})
+
+    monkeypatch.setattr("src.storage.requests.get", fake_get)
+    monkeypatch.setattr("src.storage.requests.put", fake_put)
+
+    # Device B (iPhone) starts earlier with older existing local data
+    iphone_storage = HybridStorage(env["tmp_path"] / "iphone.db", env["tmp_path"] / "iphone_bkp")
+    iphone_storage.upsert_topic("ngoai_khoa", "Bài cũ trên iPhone", source_type="external_guide")
+    time.sleep(0.02)
+
+    # Secret keys must NEVER be stored in app_preferences
+    with pytest.raises(ValueError):
+        env["storage"].set_preference("GEMINI_API_KEY", "secret-123")
+    with pytest.raises(ValueError):
+        env["storage"].set_preference("github_token", "tok-123")
+
+    # Device A (PC) creates plan + sets synced Gem URL & pushes to GitHub
+    topic = _get_topic(env)
+    sched = env["planner"].generate_exam_plan("ngoai_khoa", date(2026, 12, 15), included_topic_ids=[topic["id"]])
+    first_id = sched[0]["id"]
+    env["storage"].set_preference("gemini_gem_url", "https://gemini.google.com/gem/surgery-pro")
+
+    push_a = env["storage"].sync_with_github("user/backup-repo", "tok", direction="push")
+    assert push_a["status"] == "pushed"
+
+    # Device B (with older non-empty DB) auto-syncs -> MUST pull Device A's newer schedule & Gem URL
+    pull_b = iphone_storage.sync_with_github("user/backup-repo", "tok", direction="auto")
+    assert pull_b["status"] == "pulled"
+    assert iphone_storage.get_preference("gemini_gem_url") == "https://gemini.google.com/gem/surgery-pro"
+    iphone_planner = LearningPlanner(iphone_storage, MemoryOrchestrator(iphone_storage))
+    iphone_sched = iphone_planner.list_schedule("ngoai_khoa", include_completed=False)
+    assert any(it["id"] == first_id for it in iphone_sched)
+
+    # Calling auto-sync again when equal -> up_to_date (no redundant write)
+    noop = iphone_storage.sync_with_github("user/backup-repo", "tok", direction="auto")
+    assert noop["status"] == "up_to_date"
+
+    # Device B completes the scheduled lesson -> pushes newer state back to Cloud
+    time.sleep(0.02)
+    iphone_planner.update_schedule_status(first_id, "completed")
+    push_b = iphone_storage.sync_with_github("user/backup-repo", "tok", direction="push")
+    assert push_b["status"] == "pushed"
+
+    # Device A auto-syncs -> MUST pull Device B's completed status automatically
+    pull_a = env["storage"].sync_with_github("user/backup-repo", "tok", direction="auto")
+    assert pull_a["status"] == "pulled"
+    pc_pending = env["planner"].list_schedule("ngoai_khoa", include_completed=False)
+    assert all(it["id"] != first_id for it in pc_pending)

@@ -25,6 +25,7 @@ from src.multimodal import (
 )
 from src.planner import LearningPlanner, is_lecture_topic
 from src.storage import HybridStorage
+from src.theme import inject_pro_theme, render_brand_header
 from src.tutor import (
     AITutorOrchestrator,
     GeminiLLMClient,
@@ -39,6 +40,7 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+inject_pro_theme()
 
 MASTERY_LABELS = {
     "NOT_LEARNED": "Chưa học",
@@ -110,12 +112,12 @@ def render_message_with_diagrams(content: str) -> None:
                 height = min(560, max(240, line_cnt * 34 + 60))
                 components.html(
                     f"""
-                    <div style="background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;padding:12px;overflow-x:auto;">
+                    <div style="background:#1E293B;border:1px solid #334155;border-radius:12px;padding:14px;overflow-x:auto;">
                       <pre class="mermaid" style="margin:0;text-align:center;">{escaped}</pre>
                     </div>
                     <script type="module">
                       import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
-                      mermaid.initialize({{ startOnLoad: true, theme: 'default', securityLevel: 'loose' }});
+                      mermaid.initialize({{ startOnLoad: true, theme: 'dark', securityLevel: 'loose' }});
                     </script>
                     """,
                     height=height,
@@ -125,7 +127,7 @@ def render_message_with_diagrams(content: str) -> None:
                 safe_svg = sanitize_svg(code)
                 components.html(
                     f"""
-                    <div style="background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;padding:12px;text-align:center;overflow-x:auto;">
+                    <div style="background:#1E293B;border:1px solid #334155;border-radius:12px;padding:14px;text-align:center;overflow-x:auto;">
                       {safe_svg}
                     </div>
                     """,
@@ -249,8 +251,8 @@ if pending_nav:
     st.session_state["nav_menu"] = pending_nav
 
 # Sidebar navigation & Subject selector
-st.sidebar.title("🩺 AI Medical Tutor")
-st.sidebar.caption("Study Room V2.0 — Nhanh & Bền vững")
+st.sidebar.markdown("### AI Medical Tutor")
+st.sidebar.caption("Dark Clinical Slate · V2.0")
 
 subjects = storage.list_subjects()
 subject_names = {s["id"]: s["name"] for s in subjects}
@@ -319,7 +321,11 @@ st.sidebar.caption(SAFETY_DISCLAIMER)
 # 1. DASHBOARD
 # ==============================================================================
 if menu == "1. Dashboard":
-    st.title(f"📊 Tổng quan ôn thi — {current_subject['name']}")
+    render_brand_header(
+        f"Tổng quan ôn thi — {current_subject['name']}",
+        "Theo dõi tiến độ từng khoa, mốc thi và tiếp tục mạch học gần nhất",
+        "Clinical Slate V2.0",
+    )
     today = date.today()
 
     # Prominent Continue Learning Card (P0)
@@ -468,15 +474,19 @@ elif menu == "2. Study Room":
     active_conv = conv_store.get_conversation(st.session_state["active_conv_id"])
     conv_id = active_conv["id"]
 
-    # Header + Save Status + Manage Popover
-    h1, h2, h3 = st.columns([3.2, 1.3, 1.2])
+    # Header + Manage Popover
+    save_badge = st.session_state.get("save_status", "Đã lưu tự động")
+    mode_tag = "Chat Mode" if active_conv["active_mode"] == "chat" else "Tutor Mode"
+    h1, h3 = st.columns([4.6, 1.1])
     with h1:
-        st.title(f"💬 {active_conv['title']}")
-    with h2:
-        save_badge = st.session_state.get("save_status", "💾 Đã lưu tự động")
-        st.caption(f"**Trạng thái:** {save_badge}")
+        render_brand_header(
+            active_conv["title"],
+            f"Môn {current_subject['name']} · {save_badge}",
+            mode_tag,
+        )
     with h3:
-        with st.popover("⚙️ Quản lý"):
+        st.write("")
+        with st.popover("Quản lý", use_container_width=True):
             new_title = st.text_input("Đổi tên hội thoại:", value=active_conv["title"], key=f"ren_{conv_id}")
             if st.button("Lưu tên", key=f"btn_ren_{conv_id}"):
                 conv_store.rename_conversation(conv_id, new_title)

@@ -261,7 +261,7 @@ def filter_topics_ui(
 
 
 def auto_sync_cloud_backup(cfg: AppConfig, storage: HybridStorage, force: bool = False) -> None:
-    """Debounced cloud backup to GitHub Private Repo."""
+    """Push latest progress, schedule, and preferences to GitHub latest_sync.json."""
     target_repo = cfg.github_backup_repo or cfg.github_kb_repo
     if not (cfg.github_token and target_repo):
         return
@@ -269,16 +269,16 @@ def auto_sync_cloud_backup(cfg: AppConfig, storage: HybridStorage, force: bool =
     if not force and pending_cnt < 3:
         return
     try:
-        bkp = storage.create_local_backup(tag="auto_sync")
-        res = storage.push_backup_to_github(
-            backup_file=Path(bkp["file_path"]),
+        res = storage.sync_with_github(
             repo=target_repo,
             token=cfg.github_token,
             branch=cfg.github_backup_branch,
             remote_dir=cfg.github_backup_path,
+            direction="push",
         )
-        if res.get("status") == "synced":
+        if res.get("status") in ("pushed", "synced"):
             st.session_state["unsynced_msg_count"] = 0
+            st.session_state["last_sync_status"] = f"Đã đồng bộ {datetime.now().strftime('%H:%M')}"
             st.toast("Đã đồng bộ dữ liệu lên GitHub.")
     except Exception:
         pass
@@ -309,19 +309,28 @@ def get_core_services():
 
 cfg, storage, memory, knowledge, planner, conv_store, tutor, chat_engine = get_core_services()
 
-# Auto-pull latest backup & Markdown KB on fresh Cloud/Mobile session
+# Auto 2-way sync & Markdown KB bootstrap when opening a session on PC or iPhone
 if not st.session_state.get("cloud_bootstrapped"):
     st.session_state["cloud_bootstrapped"] = True
     target_repo = cfg.github_backup_repo or cfg.github_kb_repo
-    if cfg.github_token and target_repo and storage.is_pristine_seed():
-        pull_res = storage.pull_latest_backup_from_github(
+    pulled_cloud = False
+    if cfg.github_token and target_repo:
+        sync_res = storage.sync_with_github(
             repo=target_repo,
             token=cfg.github_token,
             branch=cfg.github_backup_branch,
             remote_dir=cfg.github_backup_path,
+            direction="auto",
         )
-        if pull_res.get("status") == "restored":
-            st.toast("Đã tự động khôi phục lịch sử học từ GitHub.")
+        st_status = sync_res.get("status", "")
+        if st_status == "pulled":
+            pulled_cloud = True
+            st.session_state["last_sync_status"] = f"Đã tải bản mới ({datetime.now().strftime('%H:%M')})"
+            st.toast("Đã tự động tải tiến độ & cài đặt mới nhất từ GitHub.")
+        elif st_status == "pushed":
+            st.session_state["last_sync_status"] = f"Đã đồng bộ ({datetime.now().strftime('%H:%M')})"
+        elif st_status == "up_to_date":
+            st.session_state["last_sync_status"] = "Đã đồng bộ 2 chiều"
     if cfg.github_token and cfg.github_kb_repo and not storage.list_topics("ngoai_khoa"):
         knowledge.sync_from_github(
             subject_id="ngoai_khoa",
@@ -330,6 +339,18 @@ if not st.session_state.get("cloud_bootstrapped"):
             branch=cfg.github_kb_branch,
             subdir=cfg.github_kb_path,
         )
+    elif pulled_cloud:
+        knowledge.load_ram_index_only("ngoai_khoa")
+    if pulled_cloud:
+        st.rerun()
+
+# Resolve synced non-secret preferences (shared between PC & iPhone)
+effective_gem_url = storage.get_preference("gemini_gem_url", cfg.gemini_gem_url) or cfg.gemini_gem_url
+effective_model = storage.get_preference("gemini_model", cfg.gemini_model) or cfg.gemini_model
+if effective_model and hasattr(tutor.llm_client, "model") and tutor.llm_client.model != effective_model:
+    tutor.llm_client.model = effective_model
+if effective_model and hasattr(chat_engine.llm_client, "model") and chat_engine.llm_client.model != effective_model:
+    chat_engine.llm_client.model = effective_model
 
 # Cross-screen navigation before sidebar radio renders
 pending_nav = st.session_state.pop("pending_nav_menu", None)
@@ -364,6 +385,32 @@ menu = st.sidebar.radio(
 
 if not cfg.gemini_api_key:
     st.sidebar.caption("Đang ở chế độ Offline (cấu hình API Key trong mục Cài đặt).")
+
+sync_target_repo = cfg.github_backup_repo or cfg.github_kb_repo
+if cfg.github_token and sync_target_repo:
+    st.sidebar.caption(f"Đồng bộ: {st.session_state.get('last_sync_status', 'Sẵn sàng 2 chiều')}")
+    if st.sidebar.button("Đồng bộ ngay", key="sb_sync_now", use_container_width=True):
+        s_res = storage.sync_with_github(
+            repo=sync_target_repo,
+            token=cfg.github_token,
+            branch=cfg.github_backup_branch,
+            remote_dir=cfg.github_backup_path,
+            direction="auto",
+        )
+        st_code = s_res.get("status", "")
+        if st_code == "pulled":
+            knowledge.load_ram_index_only("ngoai_khoa")
+            st.session_state["last_sync_status"] = f"Đã tải bản mới ({datetime.now().strftime('%H:%M')})"
+            st.toast(s_res.get("message", "Đã đồng bộ từ GitHub."))
+            st.rerun()
+        elif st_code == "pushed":
+            st.session_state["last_sync_status"] = f"Đã đẩy lên ({datetime.now().strftime('%H:%M')})"
+            st.toast(s_res.get("message", "Đã đẩy dữ liệu lên GitHub."))
+        elif st_code == "up_to_date":
+            st.session_state["last_sync_status"] = f"Đã khớp ({datetime.now().strftime('%H:%M')})"
+            st.toast(s_res.get("message", "Hai thiết bị đã đồng bộ."))
+        else:
+            st.toast(s_res.get("message", "Không thể đồng bộ lúc này."))
 
 st.sidebar.markdown("---")
 st.sidebar.caption(SAFETY_DISCLAIMER)
@@ -707,7 +754,7 @@ elif menu == "Học bài":
                         primary=True,
                     )
                 with bc2:
-                    st.link_button("Mở Gemini", cfg.gemini_gem_url, type="secondary", use_container_width=True)
+                    st.link_button("Mở Gemini", effective_gem_url, type="secondary", use_container_width=True)
 
                 with st.expander("Xem trước nội dung gói ngữ cảnh (hoặc copy dự phòng)", expanded=False):
                     st.code(packet["prompt"], language="markdown")
@@ -934,6 +981,7 @@ elif menu == "Lịch ôn thi":
             if it["status"] != "completed":
                 if cols[4].button("Xong", key=f"done_{it['id']}", use_container_width=True):
                     planner.update_schedule_status(it["id"], "completed")
+                    auto_sync_cloud_backup(cfg, storage, force=True)
                     st.rerun()
 
     with st.expander("Báo bận / Dời lịch đột xuất", expanded=False):
@@ -987,6 +1035,7 @@ elif menu == "Lịch ôn thi":
                     apply_changes=True,
                 )
                 del st.session_state["schedule_proposal"]
+                auto_sync_cloud_backup(cfg, storage, force=True)
                 st.success("Đã cập nhật lịch mới.")
                 st.rerun()
 
@@ -1052,6 +1101,7 @@ elif menu == "Lịch ôn thi":
                     exclude_non_lecture=exclude_admin,
                     pareto_80_20=pareto_mode,
                 )
+                auto_sync_cloud_backup(cfg, storage, force=True)
                 st.success(f"Đã tạo {len(created)} buổi học theo đúng phạm vi bạn chọn.")
                 st.rerun()
 
@@ -1192,6 +1242,7 @@ elif menu == "Cài đặt":
             if st.button("Thêm vào Đề cương ngoài", use_container_width=True):
                 lines = [ln.strip() for ln in ext_text.splitlines() if ln.strip()]
                 added = knowledge.register_external_guide_topics(selected_subject_id, lines)
+                auto_sync_cloud_backup(cfg, storage, force=True)
                 st.success(f"Đã thêm {len(added)} bài vào mục Đề cương ngoài.")
                 st.rerun()
 
@@ -1205,6 +1256,7 @@ elif menu == "Cài đặt":
                     if new_sid.strip() and new_sname.strip():
                         storage.add_subject(new_sid, new_sname, new_sdesc)
                         knowledge.get_subject_dir(new_sid.strip().lower().replace(" ", "_"))
+                        auto_sync_cloud_backup(cfg, storage, force=True)
                         st.success(f"Đã thêm môn {new_sname}.")
                         st.rerun()
 
@@ -1229,15 +1281,15 @@ elif menu == "Cài đặt":
                 st.success(f"Đã tạo bản sao lưu: `{Path(res['file_path']).name}`")
         with col_b2:
             if st.button("Sao lưu & Đẩy lên GitHub riêng tư", use_container_width=True):
-                res = storage.create_local_backup(tag="cloud_sync")
-                push_res = storage.push_backup_to_github(
-                    backup_file=Path(res["file_path"]),
+                push_res = storage.sync_with_github(
                     repo=cfg.github_backup_repo or cfg.github_kb_repo,
                     token=cfg.github_token,
                     branch=cfg.github_backup_branch,
                     remote_dir=cfg.github_backup_path,
+                    direction="push",
                 )
-                if push_res["status"] == "synced":
+                if push_res.get("status") in ("pushed", "synced"):
+                    st.session_state["last_sync_status"] = f"Đã đồng bộ {datetime.now().strftime('%H:%M')}"
                     st.success(push_res["message"])
                 else:
                     st.warning(push_res["message"])
@@ -1282,34 +1334,42 @@ elif menu == "Cài đặt":
 
     with tab_conn:
         model_options = list(SUPPORTED_GEMINI_MODELS)
-        if cfg.gemini_model and cfg.gemini_model not in model_options:
-            model_options.insert(0, cfg.gemini_model)
-        default_model_idx = model_options.index(cfg.gemini_model) if cfg.gemini_model in model_options else 0
+        if effective_model and effective_model not in model_options:
+            model_options.insert(0, effective_model)
+        default_model_idx = model_options.index(effective_model) if effective_model in model_options else 0
 
         with st.form("env_form"):
             g_key = st.text_input("Gemini API Key (miễn phí từ Google AI Studio)", value=cfg.gemini_api_key, type="password")
             g_model = st.selectbox("Mô hình AI Gemini:", options=model_options, index=default_model_idx)
-            g_gem_url = st.text_input("Link Gemini / Gem học Y khoa (tùy chọn)", value=cfg.gemini_gem_url)
+            g_gem_url = st.text_input("Link Gemini / Gem học Y khoa (tùy chọn, tự đồng bộ giữa máy tính & điện thoại)", value=effective_gem_url)
             gh_repo = st.text_input("Repo GitHub Ngoại khoa (VD: username/ngoai-khoa-db)", value=cfg.github_kb_repo)
             gh_branch = st.text_input("Nhánh (Branch, thường là main)", value=cfg.github_kb_branch)
             gh_path = st.text_input("Thư mục con trong repo (để trống nếu lấy toàn bộ repo)", value=cfg.github_kb_path)
             gh_bkp_repo = st.text_input("Repo GitHub Sao lưu riêng tư (để trống sẽ dùng chung repo trên)", value=cfg.github_backup_repo)
             gh_tok = st.text_input("GitHub Fine-Grained Token (dùng cho repo Private)", value=cfg.github_token, type="password")
-            if st.form_submit_button("Lưu cấu hình (.env)", type="primary"):
-                cfg.save_env_updates(
-                    {
-                        "GEMINI_API_KEY": g_key,
-                        "GEMINI_MODEL": g_model or DEFAULT_GEMINI_MODEL,
-                        "GEMINI_GEM_URL": g_gem_url or DEFAULT_GEMINI_URL,
-                        "GITHUB_KB_REPO": gh_repo,
-                        "GITHUB_KB_BRANCH": gh_branch,
-                        "GITHUB_KB_PATH": gh_path,
-                        "GITHUB_BACKUP_REPO": gh_bkp_repo,
-                        "GITHUB_TOKEN": gh_tok,
-                    }
-                )
+            if st.form_submit_button("Lưu cấu hình & Đồng bộ", type="primary"):
+                clean_model = g_model or DEFAULT_GEMINI_MODEL
+                clean_gem_url = (g_gem_url or DEFAULT_GEMINI_URL).strip() or DEFAULT_GEMINI_URL
+                try:
+                    cfg.save_env_updates(
+                        {
+                            "GEMINI_API_KEY": g_key,
+                            "GEMINI_MODEL": clean_model,
+                            "GEMINI_GEM_URL": clean_gem_url,
+                            "GITHUB_KB_REPO": gh_repo,
+                            "GITHUB_KB_BRANCH": gh_branch,
+                            "GITHUB_KB_PATH": gh_path,
+                            "GITHUB_BACKUP_REPO": gh_bkp_repo,
+                            "GITHUB_TOKEN": gh_tok,
+                        }
+                    )
+                except Exception:
+                    pass
+                storage.set_preference("gemini_model", clean_model)
+                storage.set_preference("gemini_gem_url", clean_gem_url)
+                auto_sync_cloud_backup(cfg, storage, force=True)
                 get_core_services.clear()
-                st.success("Đã lưu cấu hình an toàn vào file .env trên máy.")
+                st.success("Đã lưu cấu hình và đồng bộ cài đặt lên GitHub.")
                 st.rerun()
 
         if st.button("Kiểm tra kết nối AI thực tế ngay"):

@@ -1,20 +1,28 @@
-"""AI MEDICAL TUTOR V1.0 — Giao diện Web tiếng Việt (7 màn hình, tối ưu laptop & điện thoại)."""
+"""AI MEDICAL TUTOR V2.0 — Study Room đa phương thức, Streaming & Persistent Chat History."""
 
 from __future__ import annotations
 
+import base64
 from datetime import date, datetime
 import html
 from pathlib import Path
 import re
-from typing import Dict, List
+from typing import Any, Dict, List
 
 import streamlit as st
 import streamlit.components.v1 as components
 
+from src.chat_engine import ChatEngine
 from src.config import DEFAULT_GEMINI_MODEL, SUPPORTED_GEMINI_MODELS, AppConfig
 from src.constitution import AGENT_CONSTITUTION, SAFETY_DISCLAIMER, STUDY_MODES
+from src.conversation import ConversationStore
 from src.knowledge import KnowledgeEngine
 from src.memory import MemoryOrchestrator
+from src.multimodal import (
+    extract_document_attachment,
+    prepare_image_attachment,
+    sanitize_svg,
+)
 from src.planner import LearningPlanner, is_lecture_topic
 from src.storage import HybridStorage
 from src.tutor import (
@@ -26,7 +34,7 @@ from src.tutor import (
 
 
 st.set_page_config(
-    page_title="AI Medical Tutor V1.0",
+    page_title="AI Medical Tutor V2.0",
     page_icon="🩺",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -66,27 +74,39 @@ def get_topic_department(topic: Dict, subject_id: str) -> str:
     return "Chung (Thư mục gốc)"
 
 
-def jump_to_study_room(topic_id: str, exam_mode: str = "theory_mcq") -> None:
-    """Navigate directly to Study Room with a pre-selected topic."""
+def jump_to_study_room(
+    topic_id: str = "",
+    exam_mode: str = "theory_mcq",
+    conversation_id: str = "",
+    active_mode: str = "chat",
+) -> None:
+    """Navigate directly to Study Room with optional topic or saved conversation."""
     st.session_state["pending_nav_menu"] = "2. Study Room"
-    st.session_state["jump_topic_id"] = topic_id
-    st.session_state["jump_exam_mode"] = exam_mode
-    st.session_state["auto_start_jump"] = True
+    if conversation_id:
+        st.session_state["active_conv_id"] = conversation_id
+    if topic_id:
+        st.session_state["jump_topic_id"] = topic_id
+        st.session_state["jump_exam_mode"] = exam_mode
+        st.session_state["jump_active_mode"] = active_mode
+        st.session_state["auto_start_jump"] = True
     st.rerun()
 
 
 def render_message_with_diagrams(content: str) -> None:
-    """Render Markdown prose and any ```mermaid ... ``` diagrams cleanly."""
-    parts = re.split(r"```mermaid\s*(.*?)```", content or "", flags=re.S | re.I)
-    for idx, part in enumerate(parts):
-        if idx % 2 == 0:
-            if part.strip():
-                st.markdown(part)
-        else:
-            diagram_code = part.strip()
-            if diagram_code:
-                escaped = html.escape(diagram_code)
-                line_cnt = max(6, len(diagram_code.splitlines()))
+    """Render Markdown prose, tables, LaTeX, Mermaid diagrams, and sanitized SVG blocks."""
+    pattern = r"```(mermaid|svg)\s*(.*?)```"
+    parts = re.split(pattern, content or "", flags=re.S | re.I)
+    i = 0
+    while i < len(parts):
+        text_chunk = parts[i]
+        if text_chunk.strip():
+            st.markdown(text_chunk)
+        if i + 2 < len(parts):
+            kind = parts[i + 1].lower()
+            code = parts[i + 2].strip()
+            if kind == "mermaid" and code:
+                escaped = html.escape(code)
+                line_cnt = max(6, len(code.splitlines()))
                 height = min(560, max(240, line_cnt * 34 + 60))
                 components.html(
                     f"""
@@ -101,6 +121,18 @@ def render_message_with_diagrams(content: str) -> None:
                     height=height,
                     scrolling=True,
                 )
+            elif kind == "svg" and code:
+                safe_svg = sanitize_svg(code)
+                components.html(
+                    f"""
+                    <div style="background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;padding:12px;text-align:center;overflow-x:auto;">
+                      {safe_svg}
+                    </div>
+                    """,
+                    height=380,
+                    scrolling=True,
+                )
+        i += 3
 
 
 def filter_topics_ui(
@@ -109,7 +141,7 @@ def filter_topics_ui(
     key_prefix: str,
     show_search: bool = True,
 ) -> List[Dict]:
-    """Reusable department + keyword filter bar for Study Room, Quiz, Progress, and KB."""
+    """Reusable department + keyword filter bar."""
     departments = sorted({get_topic_department(t, subject_id) for t in topics})
     c1, c2 = st.columns([1.4, 1.6]) if show_search else (st.container(), None)
     with c1:
@@ -140,10 +172,13 @@ def filter_topics_ui(
     return result
 
 
-def auto_sync_cloud_backup(cfg: AppConfig, storage: HybridStorage) -> None:
-    """Silently create local backup and push to GitHub Private Repo when configured."""
+def auto_sync_cloud_backup(cfg: AppConfig, storage: HybridStorage, force: bool = False) -> None:
+    """Debounced cloud backup to GitHub Private Repo (runs every 3 messages or when forced)."""
     target_repo = cfg.github_backup_repo or cfg.github_kb_repo
     if not (cfg.github_token and target_repo):
+        return
+    pending_cnt = int(st.session_state.get("unsynced_msg_count", 0))
+    if not force and pending_cnt < 3:
         return
     try:
         bkp = storage.create_local_backup(tag="auto_sync")
@@ -155,34 +190,42 @@ def auto_sync_cloud_backup(cfg: AppConfig, storage: HybridStorage) -> None:
             remote_dir=cfg.github_backup_path,
         )
         if res.get("status") == "synced":
-            st.toast("Đã tự động đồng bộ tiến độ lên GitHub!", icon="☁️")
+            st.session_state["unsynced_msg_count"] = 0
+            st.toast("Đã đồng bộ tiến độ & hội thoại lên GitHub!", icon="☁️")
     except Exception:
         pass
 
 
-def init_services():
+@st.cache_resource
+def get_core_services():
+    """Cached initialization so Streamlit reruns take milliseconds instead of ~17 seconds."""
     cfg = AppConfig.load()
     storage = HybridStorage(cfg.db_path, cfg.backups_dir)
     memory = MemoryOrchestrator(storage)
     knowledge = KnowledgeEngine(storage, cfg.knowledge_dir)
-    knowledge.sync_local_markdown("ngoai_khoa")
+    if storage.list_topics("ngoai_khoa"):
+        knowledge.load_ram_index_only("ngoai_khoa")
+    else:
+        knowledge.sync_local_markdown("ngoai_khoa")
     planner = LearningPlanner(storage, memory)
+    conv_store = ConversationStore(storage)
     llm_client = (
         GeminiLLMClient(api_key=cfg.gemini_api_key, model=cfg.gemini_model)
         if cfg.gemini_api_key
         else RuleBasedFallbackClient()
     )
     tutor = AITutorOrchestrator(storage, memory, knowledge, planner, llm_client=llm_client)
-    return cfg, storage, memory, knowledge, planner, tutor
+    chat_engine = ChatEngine(knowledge, memory, conv_store, llm_client=llm_client)
+    return cfg, storage, memory, knowledge, planner, conv_store, tutor, chat_engine
 
 
-cfg, storage, memory, knowledge, planner, tutor = init_services()
+cfg, storage, memory, knowledge, planner, conv_store, tutor, chat_engine = get_core_services()
 
 # Auto-pull latest backup & Markdown KB on fresh Cloud/Mobile session
 if not st.session_state.get("cloud_bootstrapped"):
     st.session_state["cloud_bootstrapped"] = True
     target_repo = cfg.github_backup_repo or cfg.github_kb_repo
-    if cfg.github_token and target_repo and not memory.list_sessions(limit=1):
+    if cfg.github_token and target_repo and storage.is_pristine_seed():
         pull_res = storage.pull_latest_backup_from_github(
             repo=target_repo,
             token=cfg.github_token,
@@ -190,7 +233,7 @@ if not st.session_state.get("cloud_bootstrapped"):
             remote_dir=cfg.github_backup_path,
         )
         if pull_res.get("status") == "restored":
-            st.toast("Đã tự động tải tiến độ học mới nhất từ GitHub!", icon="☁️")
+            st.toast("Đã tự động khôi phục lịch sử học từ GitHub!", icon="☁️")
     if cfg.github_token and cfg.github_kb_repo and not storage.list_topics("ngoai_khoa"):
         knowledge.sync_from_github(
             subject_id="ngoai_khoa",
@@ -207,7 +250,7 @@ if pending_nav:
 
 # Sidebar navigation & Subject selector
 st.sidebar.title("🩺 AI Medical Tutor")
-st.sidebar.caption("Gia sư Y khoa — Tư duy chủ động")
+st.sidebar.caption("Study Room V2.0 — Nhanh & Bền vững")
 
 subjects = storage.list_subjects()
 subject_names = {s["id"]: s["name"] for s in subjects}
@@ -219,9 +262,9 @@ selected_subject_id = st.sidebar.selectbox(
 current_subject = next(s for s in subjects if s["id"] == selected_subject_id)
 
 if cfg.gemini_api_key:
-    st.sidebar.info(f"Mô hình AI: `{cfg.gemini_model}` (Có API Key)")
+    st.sidebar.info(f"Mô hình AI: `{cfg.gemini_model}`")
 else:
-    st.sidebar.warning("Chưa nhập Gemini API Key (Đang chạy chế độ Offline)")
+    st.sidebar.warning("Chưa nhập Gemini API Key (Chế độ Offline)")
 
 menu = st.sidebar.radio(
     "Chức năng",
@@ -237,6 +280,37 @@ menu = st.sidebar.radio(
     key="nav_menu",
 )
 
+# Sidebar Conversation History when in Study Room
+if menu == "2. Study Room":
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("💬 Lịch sử hội thoại")
+    if st.sidebar.button("➕ Cuộc trò chuyện mới", use_container_width=True):
+        new_conv = conv_store.create_conversation(
+            subject_id=selected_subject_id,
+            title="Cuộc trò chuyện mới",
+            active_mode="chat",
+        )
+        st.session_state["active_conv_id"] = new_conv["id"]
+        st.session_state["active_tutor_session_id"] = None
+        st.rerun()
+
+    conv_search = st.sidebar.text_input("Tìm hội thoại:", placeholder="Tên bài hoặc nội dung...", key="sb_conv_q")
+    convs = conv_store.list_conversations(selected_subject_id, search_query=conv_search, limit=25)
+    for c in convs:
+        pin_icon = "📌 " if c["is_pinned"] else ""
+        mode_icon = "💬" if c["active_mode"] == "chat" else "🎓"
+        is_active = c["id"] == st.session_state.get("active_conv_id")
+        btn_label = f"{pin_icon}{mode_icon} {c['title'][:26]}"
+        if st.sidebar.button(
+            btn_label,
+            key=f"sel_conv_{c['id']}",
+            type="primary" if is_active else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["active_conv_id"] = c["id"]
+            st.session_state["active_tutor_session_id"] = None
+            st.rerun()
+
 st.sidebar.markdown("---")
 st.sidebar.caption(SAFETY_DISCLAIMER)
 
@@ -247,6 +321,30 @@ st.sidebar.caption(SAFETY_DISCLAIMER)
 if menu == "1. Dashboard":
     st.title(f"📊 Tổng quan ôn thi — {current_subject['name']}")
     today = date.today()
+
+    # Prominent Continue Learning Card (P0)
+    latest_conv = conv_store.get_latest_active_conversation(selected_subject_id)
+    if latest_conv:
+        msgs = conv_store.list_messages(latest_conv["id"], limit=50)
+        last_msg = msgs[-1] if msgs else None
+        chk = latest_conv.get("checkpoint") or {}
+        mode_badge = "💬 Chat Mode" if latest_conv["active_mode"] == "chat" else "🎓 Tutor Mode"
+        with st.container(border=True):
+            cl1, cl2 = st.columns([4, 1.3])
+            with cl1:
+                st.subheader(f"🚀 Tiếp tục buổi học gần nhất: {latest_conv['title']}")
+                st.caption(f"Chế độ: **{mode_badge}** | Số tin nhắn đã lưu: **{len(msgs)}** | Cập nhật: `{latest_conv['updated_at'][:16].replace('T', ' ')}`")
+                if chk.get("goal"):
+                    st.write(f"- **Mục tiêu:** {chk['goal']}")
+                if chk.get("current_question"):
+                    st.write(f"- **Đang làm dở:** {str(chk['current_question'])[:180]}")
+                elif last_msg:
+                    preview = last_msg["content"].replace("\n", " ")[:180]
+                    st.write(f"- **Trao đổi gần nhất:** _{preview}..._")
+            with cl2:
+                st.write("")
+                if st.button("▶️ Tiếp tục ngay", type="primary", use_container_width=True):
+                    jump_to_study_room(conversation_id=latest_conv["id"])
 
     def days_left(date_str: str) -> str:
         if not date_str:
@@ -290,7 +388,7 @@ if menu == "1. Dashboard":
             with col_b:
                 if st.button("▶️ Học ngay", key=f"dash_go_{item['id']}", use_container_width=True):
                     target_mode = "practical_case" if item["session_type"] == "practical_case" else "theory_mcq"
-                    jump_to_study_room(item["topic_id"], target_mode)
+                    jump_to_study_room(topic_id=item["topic_id"], exam_mode=target_mode, active_mode="tutor")
 
     if topics:
         st.subheader("🏥 Tiến độ phủ kiến thức theo từng Khoa")
@@ -328,215 +426,471 @@ if menu == "1. Dashboard":
 
 
 # ==============================================================================
-# 2. STUDY ROOM
+# 2. STUDY ROOM V2.0 (NATURAL CHAT + TUTOR + STREAMING + MULTIMODAL)
 # ==============================================================================
 elif menu == "2. Study Room":
-    st.title("🎓 Phòng học chủ động với AI Tutor")
     topics = storage.list_topics(selected_subject_id)
-    if not topics:
-        st.warning("Chưa có bài học nào. Hãy vào **7. Knowledge Base** để đồng bộ GitHub hoặc nhập mục lục Đề cương ngoài.")
-    else:
-        filtered_topics = filter_topics_ui(topics, selected_subject_id, "sr")
-        if not filtered_topics:
-            st.info("Không tìm thấy bài học phù hợp bộ lọc. Hãy xóa từ khóa hoặc chọn 'Tất cả các Khoa'.")
+    topic_by_id = {t["id"]: t for t in topics}
+
+    # Handle jump from Dashboard / Study Plan or auto-restore latest conversation
+    jump_tid = st.session_state.pop("jump_topic_id", None)
+    jump_exam_mode = st.session_state.pop("jump_exam_mode", "theory_mcq")
+    jump_active_mode = st.session_state.pop("jump_active_mode", None)
+    auto_start_jump = st.session_state.pop("auto_start_jump", False)
+
+    if jump_tid and jump_tid in topic_by_id:
+        t_obj = topic_by_id[jump_tid]
+        existing_convs = [c for c in conv_store.list_conversations(selected_subject_id) if c.get("topic_id") == jump_tid]
+        if existing_convs:
+            active_conv = existing_convs[0]
+            conv_store.update_mode_and_topic(active_conv["id"], active_mode=jump_active_mode or active_conv["active_mode"])
         else:
-            jump_tid = st.session_state.pop("jump_topic_id", None)
-            jump_mode = st.session_state.pop("jump_exam_mode", None)
-            auto_start = st.session_state.pop("auto_start_jump", False)
-
-            topic_ids = [t["id"] for t in filtered_topics]
-            if jump_tid and jump_tid in {t["id"] for t in topics} and jump_tid not in topic_ids:
-                # Ensure jumped topic stays selectable even if a previous filter was active
-                filtered_topics = [next(t for t in topics if t["id"] == jump_tid)] + filtered_topics
-                topic_ids = [t["id"] for t in filtered_topics]
-
-            default_idx = topic_ids.index(jump_tid) if jump_tid in topic_ids else 0
-            mode_idx = 1 if jump_mode == "practical_case" else 0
-
-            col1, col2, col3 = st.columns([1.8, 1.1, 1.3])
-            with col1:
-                topic_map = {t["id"]: t for t in filtered_topics}
-                sel_topic_id = st.selectbox(
-                    "Chọn bài học:",
-                    options=topic_ids,
-                    index=default_idx,
-                    format_func=lambda tid: f"[{get_topic_department(topic_map[tid], selected_subject_id)}] {topic_map[tid]['title']}",
+            active_conv = conv_store.create_conversation(
+                subject_id=selected_subject_id,
+                topic_id=jump_tid,
+                title=t_obj["title"],
+                active_mode=jump_active_mode or "chat",
+            )
+        st.session_state["active_conv_id"] = active_conv["id"]
+    else:
+        active_conv_id = st.session_state.get("active_conv_id")
+        active_conv = conv_store.get_conversation(active_conv_id) if active_conv_id else None
+        if not active_conv or active_conv["subject_id"] != selected_subject_id:
+            active_conv = conv_store.get_latest_active_conversation(selected_subject_id)
+            if not active_conv:
+                active_conv = conv_store.create_conversation(
+                    subject_id=selected_subject_id,
+                    title="Học Ngoại khoa tự do",
+                    active_mode="chat",
                 )
-            with col2:
-                exam_mode = st.selectbox(
-                    "Mục tiêu ôn thi:",
-                    options=["theory_mcq", "practical_case"],
-                    index=mode_idx,
-                    format_func=lambda m: "Lý thuyết Trắc nghiệm (Ngày 24)" if m == "theory_mcq" else "Thực hành Lâm sàng (Ngày 30)",
-                )
-            with col3:
-                study_mode = st.selectbox(
-                    "Hình thức học:",
-                    options=list(STUDY_MODES.keys()),
-                    format_func=lambda k: STUDY_MODES[k],
-                )
+            st.session_state["active_conv_id"] = active_conv["id"]
 
-            selected_topic = topic_map[sel_topic_id]
-            col_btn1, col_btn2, col_btn3 = st.columns(3)
-            start_clicked = col_btn1.button("▶️ Bắt đầu / Tiếp tục bài cũ", use_container_width=True)
-            restart_clicked = col_btn2.button("🔄 Bắt đầu lượt mới", use_container_width=True)
-            report_clicked = col_btn3.button("📋 Kết thúc & Xem báo cáo", use_container_width=True)
+    active_conv = conv_store.get_conversation(st.session_state["active_conv_id"])
+    conv_id = active_conv["id"]
 
-            if start_clicked or auto_start:
-                try:
-                    with st.spinner("Gia sư AI đang chuẩn bị phiên học linh hoạt..."):
-                        res = tutor.start_or_continue_topic(
-                            selected_subject_id,
-                            sel_topic_id,
-                            exam_mode=exam_mode,
-                            study_mode=study_mode,
-                            resume_checkpoint=True,
-                        )
-                    st.session_state["active_session_id"] = res["session_id"]
-                    st.session_state["active_topic_id"] = sel_topic_id
-                    st.session_state["chat_history"] = res.get("history", [])
-                    st.session_state["citations"] = res.get("citations", [])
-                    st.session_state["adaptive_profile"] = res.get("adaptive_profile", {})
-                    st.session_state["pareto_pack"] = None
-                    if res.get("resumed"):
-                        st.toast("Đã khôi phục phiên học trước đó!", icon="✅")
-                except TutorAIError as exc:
-                    st.error(str(exc))
-                except Exception as exc:
-                    st.error(f"Có lỗi xảy ra khi khởi tạo buổi học: {exc}")
+    # Header + Save Status + Manage Popover
+    h1, h2, h3 = st.columns([3.2, 1.3, 1.2])
+    with h1:
+        st.title(f"💬 {active_conv['title']}")
+    with h2:
+        save_badge = st.session_state.get("save_status", "💾 Đã lưu tự động")
+        st.caption(f"**Trạng thái:** {save_badge}")
+    with h3:
+        with st.popover("⚙️ Quản lý"):
+            new_title = st.text_input("Đổi tên hội thoại:", value=active_conv["title"], key=f"ren_{conv_id}")
+            if st.button("Lưu tên", key=f"btn_ren_{conv_id}"):
+                conv_store.rename_conversation(conv_id, new_title)
+                st.rerun()
+            pc1, pc2 = st.columns(2)
+            pin_txt = "Bỏ ghim" if active_conv["is_pinned"] else "📌 Ghim"
+            if pc1.button(pin_txt, key=f"pin_{conv_id}", use_container_width=True):
+                conv_store.toggle_pin(conv_id)
+                st.rerun()
+            if pc2.button("📦 Lưu trữ", key=f"arch_{conv_id}", use_container_width=True):
+                conv_store.toggle_archive(conv_id)
+                st.session_state["active_conv_id"] = None
+                st.rerun()
+            confirm_del = st.checkbox("Xác nhận xóa hội thoại này", key=f"cdel_{conv_id}")
+            if st.button("🗑️ Xóa", key=f"del_{conv_id}", disabled=not confirm_del, use_container_width=True):
+                conv_store.delete_conversation(conv_id, approved_by_user=True)
+                st.session_state["active_conv_id"] = None
+                st.rerun()
 
-            if restart_clicked:
-                try:
-                    with st.spinner("Gia sư AI đang mở phiên mới theo hình thức bạn chọn..."):
-                        res = tutor.start_or_continue_topic(
-                            selected_subject_id,
-                            sel_topic_id,
-                            exam_mode=exam_mode,
-                            study_mode=study_mode,
-                            resume_checkpoint=False,
-                        )
-                    st.session_state["active_session_id"] = res["session_id"]
-                    st.session_state["active_topic_id"] = sel_topic_id
-                    st.session_state["chat_history"] = res.get("history", [])
-                    st.session_state["citations"] = res.get("citations", [])
-                    st.session_state["adaptive_profile"] = res.get("adaptive_profile", {})
-                    st.session_state["pareto_pack"] = None
-                except TutorAIError as exc:
-                    st.error(str(exc))
-                except Exception as exc:
-                    st.error(f"Không thể bắt đầu lượt mới: {exc}")
+    # Mode switcher + Topic context + Deep Thinking toggle
+    c_mode, c_topic, c_opts = st.columns([1.6, 2.2, 1.2])
+    with c_mode:
+        mode_choice = st.radio(
+            "Chế độ:",
+            options=["chat", "tutor"],
+            index=0 if active_conv["active_mode"] == "chat" else 1,
+            format_func=lambda m: "💬 Chat tự do" if m == "chat" else "🎓 Gia sư (Tutor)",
+            horizontal=True,
+            key=f"mode_radio_{conv_id}",
+        )
+        if mode_choice != active_conv["active_mode"]:
+            conv_store.update_mode_and_topic(conv_id, active_mode=mode_choice)
+            active_conv["active_mode"] = mode_choice
+            st.toast(
+                "Đã chuyển sang Chat Mode (hỏi đáp tự do)" if mode_choice == "chat" else "Đã chuyển sang Tutor Mode (luyện trí nhớ & chấm điểm)",
+                icon="🔄",
+            )
 
-            if report_clicked and st.session_state.get("active_session_id"):
-                report = tutor.generate_study_report(
-                    st.session_state["active_session_id"],
-                    selected_subject_id,
-                    sel_topic_id,
-                )
-                st.session_state["last_study_report"] = report
-                auto_sync_cloud_backup(cfg, storage)
+    with c_topic:
+        topic_options = [""] + [t["id"] for t in topics]
+        cur_tid = active_conv.get("topic_id", "") if active_conv.get("topic_id", "") in topic_by_id else ""
+        sel_topic_id = st.selectbox(
+            "Bài học trọng tâm (tùy chọn):",
+            options=topic_options,
+            index=topic_options.index(cur_tid),
+            format_func=lambda tid: "🌐 Hỏi tự do mọi chủ đề Ngoại khoa" if not tid else f"[{get_topic_department(topic_by_id[tid], selected_subject_id)}] {topic_by_id[tid]['title']}",
+            key=f"topic_sel_{conv_id}",
+        )
+        if sel_topic_id != active_conv.get("topic_id", ""):
+            new_t_title = topic_by_id[sel_topic_id]["title"] if sel_topic_id else active_conv["title"]
+            conv_store.update_mode_and_topic(conv_id, topic_id=sel_topic_id)
+            if sel_topic_id and active_conv["title"] in ("Cuộc trò chuyện mới", "Học Ngoại khoa tự do"):
+                conv_store.rename_conversation(conv_id, new_t_title)
+            st.rerun()
 
-            if st.session_state.get("adaptive_profile"):
-                prof = st.session_state["adaptive_profile"]
-                m_lbl = MASTERY_LABELS.get(prof.get("mastery_state", ""), prof.get("mastery_state", ""))
-                st.caption(
-                    f"Độ khó: **{prof.get('difficulty_label')}** | "
-                    f"Mức gợi ý: **{prof.get('hint_level')}/3** | "
-                    f"Mức nắm vững: **{m_lbl}**"
-                )
+    with c_opts:
+        deep_thinking = st.checkbox("🧠 Suy luận sâu", value=False, help="Bật khi cần phân tích ca khó (chậm hơn vài giây). Tắt để trả lời siêu nhanh ~1 giây.")
 
-            if selected_topic["source_type"] == "external_guide":
-                external_excerpt = st.text_area(
-                    "📝 Dán một đoạn ngắn từ Đề cương ngoài (tùy chọn — chỉ khi cần AI đối chiếu):",
-                    height=90,
-                    placeholder="Gấp đề cương lại và tự trả lời trước; chỉ dán đoạn cần kiểm tra chi tiết...",
-                )
-            else:
-                external_excerpt = ""
+    selected_topic = topic_by_id.get(sel_topic_id) if sel_topic_id else None
+    selected_topic_title = selected_topic["title"] if selected_topic else ""
 
-            # Quick interactive coach buttons (80/20 + Visual Diagram + Deep Expansion)
-            q_col1, q_col2, q_col3 = st.columns(3)
-            pareto_clicked = q_col1.button("🎯 Lõi 20% bài này (80/20)", use_container_width=True)
-            diagram_clicked = q_col2.button("🖼️ Vẽ sơ đồ cơ chế / chẩn đoán", use_container_width=True)
-            expand_clicked = q_col3.button("🔍 Mở rộng 80% chuyên sâu", use_container_width=True)
+    # Tutor Mode Controls (only shown when Tutor Mode is active)
+    exam_mode = jump_exam_mode
+    study_style = active_conv.get("study_style") or "coach_chat"
+    if mode_choice == "tutor":
+        with st.container(border=True):
+            tc1, tc2, tc3, tc4 = st.columns([1.4, 1.5, 1.1, 1.1])
+            exam_mode = tc1.selectbox(
+                "Mục tiêu thi:",
+                options=["theory_mcq", "practical_case"],
+                format_func=lambda m: "Lý thuyết (Ngày 24)" if m == "theory_mcq" else "Thực hành (Ngày 30)",
+                key=f"ex_mode_{conv_id}",
+            )
+            study_style = tc2.selectbox(
+                "Phương pháp:",
+                options=list(STUDY_MODES.keys()),
+                index=list(STUDY_MODES.keys()).index(study_style) if study_style in STUDY_MODES else 0,
+                format_func=lambda k: STUDY_MODES[k],
+                key=f"st_style_{conv_id}",
+            )
+            start_tutor_btn = tc3.button("▶️ Bắt đầu / Kiểm tra", use_container_width=True)
+            pareto_btn = tc4.button("🎯 Lõi 20% (80/20)", use_container_width=True)
 
-            if pareto_clicked:
-                try:
-                    with st.spinner("Đang chắt lọc 20% kiến thức cốt lõi & sơ đồ tư duy..."):
-                        st.session_state["pareto_pack"] = tutor.generate_pareto_80_20(
-                            selected_subject_id,
-                            sel_topic_id,
-                            exam_mode=exam_mode,
-                        )
-                except TutorAIError as exc:
-                    st.error(str(exc))
-                except Exception as exc:
-                    st.error(f"Không thể tạo khung 80/20: {exc}")
-
-            if st.session_state.get("pareto_pack") and st.session_state["pareto_pack"]["topic"]["id"] == sel_topic_id:
-                pp = st.session_state["pareto_pack"]
-                with st.expander("🎯 Bản đồ 80/20: Nắm chắc 20% cốt lõi -> Mở rộng 80%", expanded=True):
-                    st.markdown("**1. Lõi 20% sống còn (Ưu tiên nhớ chắc để ăn 80% điểm thi):**")
-                    for item in pp.get("core_20", []):
-                        st.markdown(f"- {item}")
-                    if pp.get("mermaid_diagram"):
-                        st.markdown("**2. Sơ đồ trực quan cơ chế & xử trí:**")
-                        render_message_with_diagrams(f"```mermaid\n{pp['mermaid_diagram']}\n```")
-                    with st.expander("🔓 Mở rộng 80% kiến thức chuyên sâu (khi đã chắc phần lõi)"):
-                        for item in pp.get("expand_80", []):
-                            st.markdown(f"- {item}")
-
-            if st.session_state.get("citations"):
-                with st.expander("📚 Nguồn tài liệu đối chiếu"):
-                    for cit in st.session_state["citations"]:
-                        st.write(f"- {cit}")
-
-            for msg in st.session_state.get("chat_history", []):
-                with st.chat_message(msg["role"]):
-                    if msg["role"] == "assistant":
-                        render_message_with_diagrams(msg["content"])
-                    else:
-                        st.markdown(msg["content"])
-
-            quick_prompt = ""
-            if diagram_clicked:
-                quick_prompt = f"Hãy vẽ sơ đồ trực quan cơ chế bệnh sinh và lưu đồ chẩn đoán bài {selected_topic['title']} giúp tôi dễ hình dung."
-            elif expand_clicked:
-                quick_prompt = f"Tôi đã nắm ý chính rồi, hãy mở rộng sang 80% kiến thức nâng cao, thể ít gặp và bẫy đề thi của bài {selected_topic['title']}."
-
-            if st.session_state.get("active_session_id"):
-                user_ans = st.chat_input("Hỏi bất kỳ chỗ nào chưa hiểu, yêu cầu vẽ sơ đồ, hoặc trả lời Gia sư...")
-                outgoing = quick_prompt or user_ans
-                if outgoing:
-                    st.session_state["chat_history"].append({"role": "user", "content": outgoing})
+            if start_tutor_btn or auto_start_jump:
+                if not selected_topic:
+                    st.info("Hãy chọn 1 bài học Ngoại khoa ở ô **Bài học trọng tâm** bên trên để bắt đầu kiểm tra Tutor Mode.")
+                else:
                     try:
-                        with st.spinner("Gia sư AI đang suy nghĩ & phản hồi..."):
-                            turn_res = tutor.conversational_turn(
-                                session_id=st.session_state["active_session_id"],
-                                subject_id=selected_subject_id,
-                                topic_id=sel_topic_id,
-                                user_message=outgoing,
+                        with st.spinner("Gia sư đang chuẩn bị câu hỏi gợi nhớ..."):
+                            res = tutor.start_or_continue_topic(
+                                selected_subject_id,
+                                sel_topic_id,
                                 exam_mode=exam_mode,
-                                study_mode="visual_diagram" if diagram_clicked else study_mode,
-                                external_excerpt=external_excerpt,
+                                study_mode=study_style,
+                                resume_checkpoint=True,
                             )
-                        st.session_state["chat_history"].append({"role": "assistant", "content": turn_res["tutor_reply"]})
-                        st.session_state["adaptive_profile"] = turn_res["adaptive_profile"]
+                        st.session_state["active_tutor_session_id"] = res["session_id"]
+                        conv_store.append_message(conv_id, "assistant", res["question"], mode="tutor", citations=res.get("citations"))
+                        conv_store.save_study_checkpoint(
+                            conv_id,
+                            {
+                                "topic_id": sel_topic_id,
+                                "topic_title": selected_topic_title,
+                                "goal": f"Nắm vững & vận dụng: {selected_topic_title}",
+                                "current_question": res["question"],
+                                "study_style": study_style,
+                            },
+                        )
                         st.rerun()
                     except TutorAIError as exc:
                         st.error(str(exc))
-                    except Exception as exc:
-                        st.error(f"Lỗi khi xử lý hội thoại: {exc}")
-            elif quick_prompt:
-                st.info("Hãy bấm **▶️ Bắt đầu / Tiếp tục bài cũ** ở trên trước khi yêu cầu sơ đồ hoặc mở rộng trong chat.")
 
-            if st.session_state.get("last_study_report"):
-                rep = st.session_state["last_study_report"]
-                st.success(f"### BÁO CÁO BUỔI HỌC — {rep['topic_title']}")
-                st.write(f"- **Điểm trung bình:** {rep['average_score']}/10 | **Trạng thái:** {MASTERY_LABELS.get(rep['mastery_state'], rep['mastery_state'])}")
-                st.write(f"- **Số lượt đánh giá:** {rep['completed_turns']}")
-                st.write(f"- **Điểm cần củng cố:** {', '.join(rep['weak_points']) if rep['weak_points'] else 'Không có'}")
-                st.write(f"- **Lịch ôn tiếp theo:** {rep['next_review_date']}")
-                st.write(f"- **Mục tiêu buổi sau:** {rep['next_session_goal']}")
+            if pareto_btn:
+                if not selected_topic:
+                    st.info("Hãy chọn 1 bài học để xuất bản đồ 80/20.")
+                else:
+                    try:
+                        with st.spinner("Đang chắt lọc 20% kiến thức cốt lõi..."):
+                            pp = tutor.generate_pareto_80_20(selected_subject_id, sel_topic_id, exam_mode=exam_mode)
+                        pareto_md = (
+                            f"### 🎯 Bản đồ 80/20: {pp['topic']['title']}\n\n"
+                            f"**1. Lõi 20% sống còn (ưu tiên thuộc lòng để ăn 80% điểm thi):**\n"
+                            + "\n".join(f"- {x}" for x in pp.get("core_20", []))
+                            + (f"\n\n```mermaid\n{pp['mermaid_diagram']}\n```" if pp.get("mermaid_diagram") else "")
+                            + "\n\n**2. Mở rộng 80% chuyên sâu:**\n"
+                            + "\n".join(f"- {x}" for x in pp.get("expand_80", []))
+                        )
+                        conv_store.append_message(conv_id, "assistant", pareto_md, mode="tutor", citations=pp.get("citations"))
+                        st.rerun()
+                    except TutorAIError as exc:
+                        st.error(str(exc))
+
+            if st.session_state.get("active_tutor_session_id") and selected_topic:
+                if st.button("📋 Kết thúc buổi & Lưu báo cáo tiến độ", key=f"rep_{conv_id}"):
+                    rep = tutor.generate_study_report(
+                        st.session_state["active_tutor_session_id"],
+                        selected_subject_id,
+                        sel_topic_id,
+                    )
+                    rep_md = (
+                        f"### 📋 BÁO CÁO BUỔI HỌC — {rep['topic_title']}\n"
+                        f"- **Điểm trung bình:** {rep['average_score']}/10 | **Mức nắm vững:** {MASTERY_LABELS.get(rep['mastery_state'], rep['mastery_state'])}\n"
+                        f"- **Điểm cần ôn:** {', '.join(rep['weak_points']) if rep['weak_points'] else 'Không có'}\n"
+                        f"- **Lịch ôn tiếp theo:** {rep['next_review_date']}\n"
+                        f"- **Mục tiêu buổi sau:** {rep['next_session_goal']}"
+                    )
+                    conv_store.append_message(conv_id, "assistant", rep_md, mode="tutor")
+                    auto_sync_cloud_backup(cfg, storage, force=True)
+                    st.rerun()
+
+    # Display persistent conversation messages
+    messages = conv_store.list_messages(conv_id, limit=200)
+    if not messages:
+        st.info(
+            "👋 Chào bạn! Hãy hỏi bất kỳ điều gì về Ngoại khoa (cơ chế, chẩn đoán phân biệt, so sánh bệnh lý, vẽ sơ đồ, hoặc đính kèm ảnh/PDF/Word/PPT ở nút **📎 Đính kèm** bên dưới)."
+        )
+
+    for m in messages:
+        with st.chat_message(m["role"]):
+            for att in m.get("attachments", []):
+                if att.get("kind") == "image" and att.get("b64"):
+                    st.image(base64.b64decode(att["b64"]), caption=att.get("source_label", "Ảnh đính kèm"), width=360)
+                elif att.get("kind") == "generated_image" and att.get("b64"):
+                    st.image(base64.b64decode(att["b64"]), caption="🎨 Hình minh họa AI tạo mới", width=420)
+                elif att.get("kind") == "document":
+                    st.caption(f"📄 {att.get('source_label', att.get('filename', 'Tài liệu'))}")
+            if m["role"] == "assistant":
+                render_message_with_diagrams(m["content"])
+                if m.get("citations"):
+                    with st.expander("📚 Nguồn đối chiếu"):
+                        for cit in m["citations"]:
+                            st.write(f"- {cit}")
+            else:
+                st.markdown(m["content"])
+
+    # Modern Action Bar below last assistant message
+    last_ai = next((m for m in reversed(messages) if m["role"] == "assistant"), None)
+    last_user = next((m for m in reversed(messages) if m["role"] == "user"), None)
+    triggered_action = None
+    if last_ai:
+        ab1, ab2, ab3, ab4, ab5, ab6, ab7 = st.columns([1, 1.2, 1.2, 1, 1, 1, 1])
+        if ab1.button("🔄 Tạo lại", key=f"act_regen_{conv_id}", use_container_width=True):
+            triggered_action = "regenerate"
+        if ab2.button("💡 Dễ hiểu hơn", key=f"act_simp_{conv_id}", use_container_width=True):
+            triggered_action = "simpler"
+        if ab3.button("🔬 Sâu hơn", key=f"act_deep_{conv_id}", use_container_width=True):
+            triggered_action = "deeper"
+        if ab4.button("⏩ Tiếp tục", key=f"act_cont_{conv_id}", use_container_width=True):
+            triggered_action = "continue"
+        if ab5.button("📝 Tóm tắt", key=f"act_sum_{conv_id}", use_container_width=True):
+            triggered_action = "summarize"
+        if ab6.button("🖼️ Sơ đồ", key=f"act_vis_{conv_id}", use_container_width=True):
+            triggered_action = "draw_visual"
+        with ab7.popover("📋 Copy / Sửa"):
+            st.caption("Sao chép câu trả lời gần nhất:")
+            st.code(last_ai["content"], language="markdown")
+            if last_user:
+                edited_q = st.text_area("Sửa câu hỏi gần nhất của bạn:", value=last_user["content"], key=f"edit_q_{conv_id}")
+                if st.button("Gửi lại câu đã sửa", key=f"resend_{conv_id}"):
+                    conv_store.update_last_user_message(conv_id, edited_q)
+                    triggered_action = "regenerate"
+
+    # Compact Multimodal & Image Generation Bar (clean for Surface Pro & iPhone)
+    mc1, mc2 = st.columns([1.5, 1.5])
+    staged_images: List[Dict[str, Any]] = []
+    staged_docs: List[Dict[str, Any]] = []
+    with mc1:
+        with st.popover("📎 Đính kèm Ảnh / PDF / Word / PPT", use_container_width=True):
+            uploads = st.file_uploader(
+                "Chọn ảnh hoặc tài liệu (PNG, JPG, PDF, DOCX, PPTX):",
+                type=["png", "jpg", "jpeg", "webp", "pdf", "docx", "pptx", "txt", "md"],
+                accept_multiple_files=True,
+                key=f"uploader_{conv_id}",
+            )
+            if uploads:
+                for uf in uploads:
+                    raw_b = uf.read()
+                    ext = Path(uf.name).suffix.lower()
+                    try:
+                        if ext in (".png", ".jpg", ".jpeg", ".webp"):
+                            img_info = prepare_image_attachment(raw_b, uf.name)
+                            staged_images.append(img_info)
+                            st.success(f"🖼️ {uf.name} ({img_info['size_label']})")
+                        else:
+                            doc_info = extract_document_attachment(raw_b, uf.name)
+                            staged_docs.append(doc_info)
+                            st.success(f"📄 {uf.name} ({doc_info['pages']} trang/slide)")
+                    except Exception as exc:
+                        st.error(f"Không đọc được `{uf.name}`: {exc}")
+
+    img_gen_prompt = ""
+    with mc2:
+        with st.popover("🎨 Tạo hình minh họa", use_container_width=True):
+            ig_in = st.text_input(
+                "Mô tả hình giải phẫu / cơ chế muốn vẽ:",
+                placeholder="VD: Cơ chế viêm ruột thừa cấp, lưu đồ xử trí tắc ruột...",
+                key=f"ig_in_{conv_id}",
+            )
+            if st.button("✨ Vẽ hình ngay", key=f"ig_btn_{conv_id}", use_container_width=True) and ig_in.strip():
+                img_gen_prompt = ig_in.strip()
+
+    # Handle Image Generation (Nano Banana -> automatic free SVG/Mermaid fallback)
+    if img_gen_prompt:
+        conv_store.append_message(conv_id, "user", f"🎨 Yêu cầu tạo hình minh họa: {img_gen_prompt}", mode=mode_choice)
+        if hasattr(tutor.llm_client, "generate_image_nano_banana"):
+            with st.spinner("Đang thử tạo ảnh bằng Gemini Nano Banana..."):
+                img_res = tutor.llm_client.generate_image_nano_banana(
+                    f"Clean medical educational diagram for Vietnamese medical student: {img_gen_prompt}. White background, clear anatomical layout."
+                )
+        else:
+            img_res = {"status": "unavailable", "message": "Chế độ offline."}
+
+        if img_res.get("status") == "ok":
+            b64_img = base64.b64encode(img_res["bytes"]).decode("ascii")
+            conv_store.append_message(
+                conv_id,
+                "assistant",
+                f"Đã tạo hình minh họa bằng **{img_res.get('model')}** cho chủ đề: *{img_gen_prompt}*",
+                mode=mode_choice,
+                attachments=[{"kind": "generated_image", "b64": b64_img}],
+            )
+            st.rerun()
+        else:
+            # Automatic 0 VND visual fallback (SVG/Mermaid + copyable Gemini prompt)
+            notice = img_res.get("message", "")
+            with st.chat_message("assistant"):
+                st.info(f"ℹ️ {notice}")
+                stream, citations = chat_engine.stream_chat_reply(
+                    conversation_id=conv_id,
+                    subject_id=selected_subject_id,
+                    user_text=(
+                        f"Hãy vẽ một sơ đồ minh họa giáo dục cực kỳ trực quan (dùng khối ```svg hoặc ```mermaid) cho: {img_gen_prompt}. "
+                        "Cuối bài tặng thêm 1 khung Prompt tiếng Anh ngắn để học viên có thể copy dán sang ứng dụng Gemini nếu muốn ảnh 3D."
+                    ),
+                    topic_title=selected_topic_title,
+                    deep_thinking=deep_thinking,
+                )
+                stop_ph = st.empty()
+                stop_ph.button("⏹️ Dừng tạo", key=f"stop_ig_{conv_id}")
+                full_text = st.write_stream(stream)
+                stop_ph.empty()
+            conv_store.append_message(conv_id, "assistant", str(full_text), mode=mode_choice, citations=citations)
+            st.session_state["unsynced_msg_count"] = int(st.session_state.get("unsynced_msg_count", 0)) + 2
+            auto_sync_cloud_backup(cfg, storage)
+            st.rerun()
+
+    # Handle Quick Action Trigger
+    if triggered_action:
+        with st.chat_message("assistant"):
+            try:
+                stream, citations = chat_engine.stream_quick_action(
+                    conversation_id=conv_id,
+                    subject_id=selected_subject_id,
+                    action=triggered_action,
+                    topic_title=selected_topic_title,
+                    deep_thinking=deep_thinking,
+                )
+                stop_ph = st.empty()
+                stop_ph.button("⏹️ Dừng tạo", key=f"stop_qa_{conv_id}")
+                full_text = st.write_stream(stream)
+                stop_ph.empty()
+                conv_store.append_message(conv_id, "assistant", str(full_text), mode=mode_choice, citations=citations)
+                st.session_state["save_status"] = "💾 Đã lưu"
+                st.session_state["unsynced_msg_count"] = int(st.session_state.get("unsynced_msg_count", 0)) + 1
+                auto_sync_cloud_backup(cfg, storage)
+                st.rerun()
+            except TutorAIError as exc:
+                st.error(str(exc))
+
+    # Chat Input (handles both Chat Mode streaming & Tutor Mode coaching)
+    placeholder_txt = (
+        "Hỏi bất kỳ điều gì, đính kèm ảnh/PDF rồi hỏi, hoặc yêu cầu vẽ bảng/sơ đồ..."
+        if mode_choice == "chat"
+        else "Trả lời câu hỏi Gia sư, giảng lại theo Feynman, hoặc hỏi chỗ chưa hiểu..."
+    )
+    user_input = st.chat_input(placeholder_txt)
+    if user_input:
+        att_meta: List[Dict[str, Any]] = []
+        for img in staged_images:
+            att_meta.append(
+                {
+                    "kind": "image",
+                    "filename": img["filename"],
+                    "source_label": img["source_label"],
+                    "b64": base64.b64encode(img["bytes"]).decode("ascii"),
+                }
+            )
+        for doc in staged_docs:
+            att_meta.append(
+                {
+                    "kind": "document",
+                    "filename": doc["filename"],
+                    "source_label": doc["source_label"],
+                }
+            )
+
+        st.session_state["save_status"] = "⏳ Đang lưu..."
+        conv_store.append_message(
+            conv_id,
+            "user",
+            user_input,
+            mode=mode_choice,
+            attachments=att_meta,
+        )
+        # Auto-title new conversations from the first user prompt
+        if active_conv["title"] in ("Cuộc trò chuyện mới", "Học Ngoại khoa tự do"):
+            conv_store.rename_conversation(conv_id, user_input[:50])
+
+        with st.chat_message("user"):
+            for att in att_meta:
+                if att.get("kind") == "image" and att.get("b64"):
+                    st.image(base64.b64decode(att["b64"]), caption=att["source_label"], width=360)
+                elif att.get("kind") == "document":
+                    st.caption(f"📄 {att['source_label']}")
+            st.markdown(user_input)
+
+        with st.chat_message("assistant"):
+            try:
+                if mode_choice == "chat" or not selected_topic:
+                    stream, citations = chat_engine.stream_chat_reply(
+                        conversation_id=conv_id,
+                        subject_id=selected_subject_id,
+                        user_text=user_input,
+                        topic_title=selected_topic_title,
+                        image_attachments=staged_images,
+                        doc_attachments=staged_docs,
+                        deep_thinking=deep_thinking,
+                    )
+                    stop_ph = st.empty()
+                    stop_ph.button("⏹️ Dừng tạo", key=f"stop_chat_{conv_id}")
+                    full_reply = str(st.write_stream(stream))
+                    stop_ph.empty()
+                else:
+                    # Tutor Mode: evaluates/adapts and updates 4-layer memory
+                    tutor_sid = st.session_state.get("active_tutor_session_id")
+                    if not tutor_sid:
+                        tutor_sid = memory.start_session(selected_subject_id, sel_topic_id, mode=exam_mode)
+                        st.session_state["active_tutor_session_id"] = tutor_sid
+                    doc_excerpt = "\n\n".join(d.get("text", "")[:2000] for d in staged_docs)
+                    with st.spinner("Gia sư AI đang phân tích & cập nhật trí nhớ..."):
+                        turn_res = tutor.conversational_turn(
+                            session_id=tutor_sid,
+                            subject_id=selected_subject_id,
+                            topic_id=sel_topic_id,
+                            user_message=user_input,
+                            exam_mode=exam_mode,
+                            study_mode=study_style,
+                            external_excerpt=doc_excerpt,
+                        )
+                    full_reply = turn_res["tutor_reply"]
+                    citations = turn_res.get("citations", [])
+                    render_message_with_diagrams(full_reply)
+
+                conv_store.append_message(conv_id, "assistant", full_reply, mode=mode_choice, citations=citations)
+                conv_store.save_study_checkpoint(
+                    conv_id,
+                    {
+                        "topic_id": sel_topic_id,
+                        "topic_title": selected_topic_title or active_conv["title"],
+                        "goal": selected_topic_title or active_conv["title"],
+                        "last_user_message": user_input[:160],
+                        "current_question": full_reply[-200:],
+                    },
+                )
+                st.session_state["save_status"] = "💾 Đã lưu"
+                st.session_state["unsynced_msg_count"] = int(st.session_state.get("unsynced_msg_count", 0)) + 2
+                auto_sync_cloud_backup(cfg, storage)
+                st.rerun()
+            except TutorAIError as exc:
+                st.session_state["save_status"] = "⚠️ Lỗi AI"
+                st.error(str(exc))
+            except Exception as exc:
+                st.session_state["save_status"] = "⚠️ Lỗi hệ thống"
+                st.error(f"Có lỗi xảy ra khi xử lý: {exc}")
 
 
 # ==============================================================================
@@ -694,7 +1048,7 @@ elif menu == "3. Study Plan":
             cols[2].write(STATUS_LABELS.get(it["status"], it["status"]))
             if cols[3].button("▶️ Học", key=f"go_{it['id']}", use_container_width=True):
                 target_mode = "practical_case" if it["session_type"] == "practical_case" else "theory_mcq"
-                jump_to_study_room(it["topic_id"], target_mode)
+                jump_to_study_room(topic_id=it["topic_id"], exam_mode=target_mode, active_mode="tutor")
             if it["status"] != "completed":
                 if cols[4].button("Xong", key=f"done_{it['id']}", use_container_width=True):
                     planner.update_schedule_status(it["id"], "completed")
@@ -776,7 +1130,7 @@ elif menu == "4. Quiz":
                             mode=pack["mode"],
                         )
                         st.session_state["mcq_result"] = res
-                        auto_sync_cloud_backup(cfg, storage)
+                        auto_sync_cloud_backup(cfg, storage, force=True)
 
             mcq_res = st.session_state.get("mcq_result")
             if mcq_res:
@@ -960,6 +1314,7 @@ elif menu == "7. Knowledge Base":
                         "GITHUB_TOKEN": gh_tok,
                     }
                 )
+                get_core_services.clear()
                 st.success("Đã lưu cấu hình an toàn vào file .env trên máy!")
                 st.rerun()
 
@@ -986,12 +1341,14 @@ elif menu == "7. Knowledge Base":
                 subdir=cfg.github_kb_path,
             )
             if sync_res["status"] == "synced":
+                get_core_services.clear()
                 st.success(sync_res["message"])
             else:
                 st.warning(sync_res["message"])
 
         if st.button("📂 Quét lại thư mục tài liệu trên máy"):
             loc = knowledge.sync_local_markdown(selected_subject_id)
+            get_core_services.clear()
             st.info(f"Đã lập chỉ mục {loc['files_indexed']} file ({loc['chunks_indexed']} đoạn kiến thức).")
 
     with col_k2:

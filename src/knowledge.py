@@ -34,8 +34,9 @@ def _tokenize(text: str) -> List[str]:
     lowered = text.lower()
     raw_tokens = re.findall(r"[0-9a-zA-ZÀ-ỹ]+", lowered)
     folded_tokens = re.findall(r"[0-9a-zA-Z]+", _strip_accents(lowered))
-    # Combine accented and ASCII-folded tokens for resilient Vietnamese search
-    return raw_tokens + [t for t in folded_tokens if t not in raw_tokens]
+    # Combine accented and ASCII-folded tokens in O(n) for fast startup indexing
+    raw_set = set(raw_tokens)
+    return raw_tokens + [t for t in folded_tokens if t not in raw_set]
 
 
 def split_markdown_chunks(markdown_text: str, file_path: str, subject_id: str) -> List[KnowledgeChunk]:

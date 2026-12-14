@@ -92,6 +92,10 @@ class ChatEngine:
             if doc.get("raw_pdf_bytes"):
                 raw_pdf_parts.append(doc["raw_pdf_bytes"])
 
+        # Avoid duplicating the current user message if it was just auto-saved before streaming
+        if history and history[-1].get("role") == "user" and history[-1].get("content", "").strip() == user_text.strip():
+            history = history[:-1]
+
         history_text = "\n".join(
             f"{'Học viên' if m['role'] == 'user' else 'Trợ lý AI'}: {m['content'][:900]}"
             for m in history[-max_history_turns:]

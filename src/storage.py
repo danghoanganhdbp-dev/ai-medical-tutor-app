@@ -602,6 +602,8 @@ class HybridStorage:
             conn.execute("PRAGMA foreign_keys = OFF;")
             try:
                 for table in BACKUP_TABLES:
+                    if table not in tables_data:
+                        continue
                     rows = tables_data.get(table, [])
                     conn.execute(f"DELETE FROM {table}")
                     if rows:

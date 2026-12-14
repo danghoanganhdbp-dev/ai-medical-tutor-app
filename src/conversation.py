@@ -151,10 +151,10 @@ class ConversationStore:
     def list_messages(self, conversation_id: str, limit: int = 200) -> List[Dict[str, Any]]:
         with self.storage.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT ?",
+                "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
                 (conversation_id, int(limit)),
             ).fetchall()
-            return [self._hydrate_msg(dict(r)) for r in rows]
+            return [self._hydrate_msg(dict(r)) for r in reversed(rows)]
 
     def update_last_user_message(self, conversation_id: str, new_content: str) -> Optional[Dict[str, Any]]:
         """Support Edit Message: update the latest user message content cleanly."""

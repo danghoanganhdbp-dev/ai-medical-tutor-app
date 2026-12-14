@@ -637,8 +637,11 @@ elif menu == "2. Study Room":
     for m in messages:
         with st.chat_message(m["role"]):
             for att in m.get("attachments", []):
-                if att.get("kind") == "image" and att.get("b64"):
-                    st.image(base64.b64decode(att["b64"]), caption=att.get("source_label", "Ảnh đính kèm"), width=360)
+                if att.get("kind") == "image":
+                    if att.get("b64"):
+                        st.image(base64.b64decode(att["b64"]), caption=att.get("source_label", "Ảnh đính kèm"), width=360)
+                    else:
+                        st.caption(f"🖼️ {att.get('source_label', att.get('filename', 'Ảnh đính kèm'))}")
                 elif att.get("kind") == "generated_image" and att.get("b64"):
                     st.image(base64.b64decode(att["b64"]), caption="🎨 Hình minh họa AI tạo mới", width=420)
                 elif att.get("kind") == "document":
@@ -754,10 +757,7 @@ elif menu == "2. Study Room":
                     topic_title=selected_topic_title,
                     deep_thinking=deep_thinking,
                 )
-                stop_ph = st.empty()
-                stop_ph.button("⏹️ Dừng tạo", key=f"stop_ig_{conv_id}")
                 full_text = st.write_stream(stream)
-                stop_ph.empty()
             conv_store.append_message(conv_id, "assistant", str(full_text), mode=mode_choice, citations=citations)
             st.session_state["unsynced_msg_count"] = int(st.session_state.get("unsynced_msg_count", 0)) + 2
             auto_sync_cloud_backup(cfg, storage)
@@ -774,10 +774,7 @@ elif menu == "2. Study Room":
                     topic_title=selected_topic_title,
                     deep_thinking=deep_thinking,
                 )
-                stop_ph = st.empty()
-                stop_ph.button("⏹️ Dừng tạo", key=f"stop_qa_{conv_id}")
                 full_text = st.write_stream(stream)
-                stop_ph.empty()
                 conv_store.append_message(conv_id, "assistant", str(full_text), mode=mode_choice, citations=citations)
                 st.session_state["save_status"] = "💾 Đã lưu"
                 st.session_state["unsynced_msg_count"] = int(st.session_state.get("unsynced_msg_count", 0)) + 1
@@ -801,7 +798,7 @@ elif menu == "2. Study Room":
                     "kind": "image",
                     "filename": img["filename"],
                     "source_label": img["source_label"],
-                    "b64": base64.b64encode(img["bytes"]).decode("ascii"),
+                    "size_label": img["size_label"],
                 }
             )
         for doc in staged_docs:
@@ -826,11 +823,10 @@ elif menu == "2. Study Room":
             conv_store.rename_conversation(conv_id, user_input[:50])
 
         with st.chat_message("user"):
-            for att in att_meta:
-                if att.get("kind") == "image" and att.get("b64"):
-                    st.image(base64.b64decode(att["b64"]), caption=att["source_label"], width=360)
-                elif att.get("kind") == "document":
-                    st.caption(f"📄 {att['source_label']}")
+            for img in staged_images:
+                st.image(img["bytes"], caption=img["source_label"], width=360)
+            for doc in staged_docs:
+                st.caption(f"📄 {doc['source_label']}")
             st.markdown(user_input)
 
         with st.chat_message("assistant"):
@@ -845,10 +841,7 @@ elif menu == "2. Study Room":
                         doc_attachments=staged_docs,
                         deep_thinking=deep_thinking,
                     )
-                    stop_ph = st.empty()
-                    stop_ph.button("⏹️ Dừng tạo", key=f"stop_chat_{conv_id}")
                     full_reply = str(st.write_stream(stream))
-                    stop_ph.empty()
                 else:
                     # Tutor Mode: evaluates/adapts and updates 4-layer memory
                     tutor_sid = st.session_state.get("active_tutor_session_id")

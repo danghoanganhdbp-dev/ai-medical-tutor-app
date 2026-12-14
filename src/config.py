@@ -12,8 +12,10 @@ from dotenv import dotenv_values, load_dotenv
 
 SECRET_KEYS = ("GEMINI_API_KEY", "GITHUB_TOKEN")
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
+DEFAULT_GEMINI_URL = "https://gemini.google.com/app"
 SUPPORTED_GEMINI_MODELS = (
     "gemini-3.5-flash",
+    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
 )
 
@@ -50,6 +52,7 @@ class AppConfig:
     env_path: Path
     gemini_api_key: str
     gemini_model: str
+    gemini_gem_url: str
     github_kb_repo: str
     github_kb_branch: str
     github_kb_path: str
@@ -83,6 +86,7 @@ class AppConfig:
             env_path=env_path,
             gemini_api_key=_read_setting("GEMINI_API_KEY", ""),
             gemini_model=_read_setting("GEMINI_MODEL", DEFAULT_GEMINI_MODEL) or DEFAULT_GEMINI_MODEL,
+            gemini_gem_url=_read_setting("GEMINI_GEM_URL", DEFAULT_GEMINI_URL) or DEFAULT_GEMINI_URL,
             github_kb_repo=_read_setting("GITHUB_KB_REPO", ""),
             github_kb_branch=_read_setting("GITHUB_KB_BRANCH", "main") or "main",
             github_kb_path=_read_setting("GITHUB_KB_PATH", ""),
@@ -107,6 +111,7 @@ class AppConfig:
         ordered_keys = [
             "GEMINI_API_KEY",
             "GEMINI_MODEL",
+            "GEMINI_GEM_URL",
             "GITHUB_KB_REPO",
             "GITHUB_KB_BRANCH",
             "GITHUB_KB_PATH",
@@ -129,6 +134,7 @@ class AppConfig:
         """Return config metadata with secrets masked (never expose API keys or tokens)."""
         return {
             "gemini_model": self.gemini_model,
+            "gemini_gem_url": self.gemini_gem_url,
             "gemini_api_key_configured": "yes" if self.gemini_api_key else "no",
             "github_kb_repo": self.github_kb_repo,
             "github_kb_branch": self.github_kb_branch,

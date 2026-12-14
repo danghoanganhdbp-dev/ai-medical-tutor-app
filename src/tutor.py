@@ -51,40 +51,56 @@ class GeminiLLMClient:
         self.api_key = api_key
         self.model = model
 
-    def _build_config(self, types: Any, system_prompt: str, temperature: float, deep_thinking: bool) -> Any:
+    def _build_config(self, types: Any, system_prompt: str, temperature: float, deep_thinking: bool, model_name: str) -> Any:
         kwargs: Dict[str, Any] = {
             "system_instruction": system_prompt,
             "temperature": temperature,
         }
-        # Only disable thinking budget for flash models that support it cleanly
-        if not deep_thinking and "lite" not in (self.model or "").lower():
+        # Only set thinking_budget=0 on gemini-3.5-flash (lite and hydrogen reject or manage thinking differently)
+        low_m = (model_name or "").lower()
+        if not deep_thinking and "3.5-flash" in low_m and "lite" not in low_m:
             kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
         return types.GenerateContentConfig(**kwargs)
 
+    @staticmethod
+    def _fallback_model(model_name: str) -> Optional[str]:
+        low = (model_name or "").lower()
+        if "hydrogen" in low:
+            return "gemini-3.5-flash"
+        if low == "gemini-3.5-flash":
+            return "gemini-3.5-flash-lite"
+        return None
+
     def generate(self, system_prompt: str, user_prompt: Any, deep_thinking: bool = False) -> str:
         if not self.api_key:
-            raise TutorAIError("Chưa cấu hình Gemini API Key. Hãy vào mục **7. Knowledge Base** để nhập key miễn phí.")
+            raise TutorAIError("Chưa cấu hình Gemini API Key. Hãy vào mục **Kho tài liệu** để nhập key miễn phí.")
         from google import genai
         from google.genai import types
 
         last_exc: Optional[Exception] = None
-        for attempt in range(2):
+        active_model = self.model
+        for attempt in range(3):
             try:
                 client = genai.Client(api_key=self.api_key)
                 response = client.models.generate_content(
-                    model=self.model,
+                    model=active_model,
                     contents=user_prompt,
-                    config=self._build_config(types, system_prompt, 0.4, deep_thinking),
+                    config=self._build_config(types, system_prompt, 0.4, deep_thinking, active_model),
                 )
                 return (response.text or "").strip()
             except Exception as exc:
                 last_exc = exc
                 low = str(exc).lower()
+                if ("429" in str(exc) or "resource_exhausted" in low or "quota" in low):
+                    fb = self._fallback_model(active_model)
+                    if fb:
+                        active_model = fb
+                        continue
                 if attempt == 0 and any(k in low for k in ("timeout", "timed out", "connection", "503", "unavailable")):
                     time.sleep(1.2)
                     continue
                 break
-        raise TutorAIError(_translate_gemini_error(last_exc or RuntimeError("Unknown error"), self.model))
+        raise TutorAIError(_translate_gemini_error(last_exc or RuntimeError("Unknown error"), active_model))
 
     def generate_stream(
         self,
@@ -92,25 +108,36 @@ class GeminiLLMClient:
         contents: Any,
         deep_thinking: bool = False,
     ) -> Iterable[str]:
-        """Stream text tokens immediately (TTFT ~1s on gemini-3.5-flash)."""
+        """Stream text tokens immediately with automatic 429 quota fallback."""
         if not self.api_key:
-            raise TutorAIError("Chưa cấu hình Gemini API Key. Hãy vào mục **7. Knowledge Base** để nhập key miễn phí.")
+            raise TutorAIError("Chưa cấu hình Gemini API Key. Hãy vào mục **Kho tài liệu** để nhập key miễn phí.")
         from google import genai
         from google.genai import types
 
-        try:
-            client = genai.Client(api_key=self.api_key)
-            stream = client.models.generate_content_stream(
-                model=self.model,
-                contents=contents,
-                config=self._build_config(types, system_prompt, 0.5, deep_thinking),
-            )
-            for chunk in stream:
-                txt = getattr(chunk, "text", None)
-                if txt:
-                    yield txt
-        except Exception as exc:
-            raise TutorAIError(_translate_gemini_error(exc, self.model)) from exc
+        active_model = self.model
+        for _ in range(2):
+            emitted = False
+            try:
+                client = genai.Client(api_key=self.api_key)
+                stream = client.models.generate_content_stream(
+                    model=active_model,
+                    contents=contents,
+                    config=self._build_config(types, system_prompt, 0.5, deep_thinking, active_model),
+                )
+                for chunk in stream:
+                    txt = getattr(chunk, "text", None)
+                    if txt:
+                        emitted = True
+                        yield txt
+                return
+            except Exception as exc:
+                low = str(exc).lower()
+                if not emitted and ("429" in str(exc) or "resource_exhausted" in low or "quota" in low):
+                    fb = self._fallback_model(active_model)
+                    if fb:
+                        active_model = fb
+                        continue
+                raise TutorAIError(_translate_gemini_error(exc, active_model)) from exc
 
     def generate_image_nano_banana(self, prompt: str) -> Dict[str, Any]:
         """Try generating an educational medical image via Gemini Nano Banana; gracefully report 429 Free Tier quota=0."""

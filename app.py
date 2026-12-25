@@ -26,6 +26,16 @@ from src.multimodal import (
     sanitize_svg,
 )
 from src.planner import LearningPlanner, is_lecture_topic
+from src.practical_event import (
+    EVENT_DAYS,
+    EVENT_EXAM_DATE,
+    build_quest_gemini_prompt,
+    complete_quest,
+    get_event_stats,
+    ingest_event_sync_result,
+    load_event_progress,
+    reset_quest,
+)
 from src.storage import HybridStorage
 from src.theme import inject_pro_theme, render_brand_header
 from src.tutor import (
@@ -374,6 +384,7 @@ menu = st.sidebar.radio(
     "Điều hướng",
     [
         "Hôm nay",
+        "Chiến dịch 30/12",
         "Học bài",
         "Lịch ôn thi",
         "Trắc nghiệm",
@@ -451,6 +462,25 @@ if menu == "Hôm nay":
     c2.metric("Thi Thực hành", days_left(current_subject.get("exam_practical_date", "")))
     c3.metric("Đã ôn / Thành thạo", f"{learned_cnt} / {mastered_cnt}")
     c4.metric("Còn lại trong lịch", f"{len(pending_sched)} buổi")
+
+    # Live Limited-Time Event Banner (Chiến dịch Thực hành Ngoại V1: 25/12 – 30/12)
+    ev_prog_dash = load_event_progress(storage)
+    ev_stats_dash = get_event_stats(ev_prog_dash)
+    with st.container(border=True):
+        eb1, eb2 = st.columns([3.4, 1.3])
+        with eb1:
+            st.caption("SỰ KIỆN GIỚI HẠN · 25/12 – 30/12 · 80/20 HIGH-FRICTION")
+            st.markdown(
+                f"**Chiến dịch Thực hành Ngoại V1** — {ev_stats_dash['rank']['title']} · "
+                f"**{ev_stats_dash['xp']} XP** · {ev_stats_dash['done_quests']}/{ev_stats_dash['total_quests']} Ải · "
+                f"Chuỗi {ev_stats_dash['streak_days']} ngày"
+            )
+            st.progress(ev_stats_dash["completion_pct"])
+        with eb2:
+            st.write("")
+            if st.button("Vào Chiến dịch 30/12", key="dash_open_event_btn", type="primary", use_container_width=True):
+                st.session_state["pending_nav_menu"] = "Chiến dịch 30/12"
+                st.rerun()
 
     # Row 2: 2 prominent action cards (Continue Paused vs Next in Plan)
     latest_conv = conv_store.get_latest_active_conversation(selected_subject_id)
@@ -603,6 +633,190 @@ if menu == "Hôm nay":
                 st.warning(f"Đã xếp lịch ôn cho {len(scheduled)} bài cần củng cố.")
             else:
                 st.success("Chưa phát hiện bài nào suy giảm trí nhớ quá ngưỡng.")
+
+
+# ==============================================================================
+# 1B. CHIẾN DỊCH 30/12 (SỰ KIỆN GAME HÓA ÔN THI THỰC HÀNH NGOẠI V1)
+# ==============================================================================
+elif menu == "Chiến dịch 30/12":
+    ev_progress = load_event_progress(storage)
+    ev_stats = get_event_stats(ev_progress)
+    rank_info = ev_stats["rank"]
+    completed_map = ev_progress.get("completed_quests") or {}
+
+    try:
+        exam_d_obj = datetime.strptime(EVENT_EXAM_DATE, "%Y-%m-%d").date()
+        d_left = (exam_d_obj - date.today()).days
+        countdown_txt = f"Còn {d_left} ngày tới 30/12" if d_left > 0 else ("Hôm nay thi 30/12" if d_left == 0 else "Đã qua 30/12")
+    except ValueError:
+        countdown_txt = "Mốc 30/12"
+
+    render_brand_header(
+        "Chiến dịch Thực hành Ngoại V1",
+        f"25/12 – 30/12 · 6 Khoa · Mỗi buổi chia 3 Ải ngắn dán Gemini tối ưu ma sát não ({countdown_txt})",
+        rank_info["title"],
+    )
+
+    # Event HUD KPIs
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Tổng XP", f"{ev_stats['xp']} / {ev_stats['total_xp_possible']}")
+    m2.metric("Tiến độ Ải", f"{ev_stats['done_quests']} / {ev_stats['total_quests']}")
+    m3.metric("Chuỗi / Max Combo", f"{ev_stats['streak_days']} ngày · x{ev_stats['best_combo']}")
+    m4.metric("Huy hiệu Khoa", f"{len(ev_stats['unlocked_badges'])} / {len(EVENT_DAYS)}")
+
+    with st.container(border=True):
+        st.caption(f"THANH THĂNG HẠNG · {rank_info['title']} -> {rank_info['next_title']} ({rank_info['xp']}/{rank_info['next_xp']} XP)")
+        st.progress(rank_info["progress_pct"])
+        if ev_stats["unlocked_badges"]:
+            st.caption("Huy hiệu đã mở khóa: " + " · ".join(f"[{b}]" for b in ev_stats["unlocked_badges"]))
+        else:
+            st.caption("Hoàn thành đủ 3 Ải trong 1 ngày để mở khóa Huy hiệu Khoa và đánh bại BOSS.")
+
+    # Auto-select today's campaign day (default Day 1 before 25/12)
+    today_iso = date.today().isoformat()
+    default_day_idx = 0
+    for idx_d, d_obj in enumerate(EVENT_DAYS):
+        if d_obj["date"] == today_iso:
+            default_day_idx = idx_d
+            break
+        if today_iso > d_obj["date"]:
+            default_day_idx = idx_d
+
+    day_labels = []
+    for d_obj in EVENT_DAYS:
+        ds = ev_stats["day_status"][d_obj["day_index"]]
+        tag = "XONG" if ds["done"] == ds["total"] else f"{ds['done']}/{ds['total']}"
+        day_labels.append(f"{d_obj['day_label']} · {d_obj['dept_code']} [{tag}]")
+
+    sel_day_i = st.selectbox(
+        "Chọn chặng (Ngày / Khoa) trong Chiến dịch:",
+        options=list(range(len(EVENT_DAYS))),
+        index=default_day_idx,
+        format_func=lambda i: day_labels[i],
+        key="event_sel_day_idx",
+    )
+    active_day = EVENT_DAYS[sel_day_i]
+    active_ds = ev_stats["day_status"][active_day["day_index"]]
+
+    with st.container(border=True):
+        st.subheader(f"{active_day['day_label']} — {active_day['dept_name']}")
+        st.caption(active_day["summary"])
+        boss_state = "ĐÃ HẠ GỤC BOSS" if active_ds["boss_cleared"] else "BOSS ĐANG CHỜ VẤN ĐÁP"
+        st.write(f"**{active_day['boss_name']}** · `{boss_state}` · Tiến độ ngày: **{active_ds['done']}/{active_ds['total']} Ải**")
+        st.progress(active_ds["pct"])
+
+    # Quest Tabs (split 1 study day into 3 crisp Gemini prompt parts so each prompt hits maximum quality)
+    quest_tabs = st.tabs(
+        [
+            f"{'[XONG] ' if q['id'] in completed_map else ''}Phần {q['part']}: {'BOSS' if q['kind'] == 'boss' else ('Khám' if q['kind'] == 'exam' else 'Cơ chế 20%')} (+{q['xp']} XP)"
+            for q in active_day["quests"]
+        ]
+    )
+
+    for q_tab, q_obj in zip(quest_tabs, active_day["quests"]):
+        qid = q_obj["id"]
+        done_info = completed_map.get(qid)
+        with q_tab:
+            st.markdown(f"### {q_obj['title']}")
+            st.caption(
+                f"Thời lượng: ~{q_obj['duration_min']} phút · Phần thưởng: +{q_obj['xp']} XP (thưởng thêm +15/+30 XP nếu điểm >= 7.0/8.5)"
+            )
+            if done_info:
+                st.success(
+                    f"Đã vượt ải · Điểm: **{done_info['score']}/10** · Max Combo: **x{done_info.get('max_combo', 1)}** · "
+                    f"Nhận: **+{done_info.get('xp_earned', q_obj['xp'])} XP** — {done_info.get('summary', '')}"
+                )
+
+            with st.expander("Xem nhanh 20% Lõi & Bẫy câu hỏi phụ của Ải này", expanded=not bool(done_info)):
+                st.markdown("**20% Kiến thức lõi bắt buộc thuộc:**")
+                for line in q_obj["core_20"]:
+                    st.markdown(f"- {line}")
+                st.markdown("**Bẫy câu hỏi phụ 'Tại sao?' sẽ bị gài trong trận:**")
+                for trap in q_obj["friction_traps"]:
+                    st.markdown(f"- {trap}")
+
+            pkt = build_quest_gemini_prompt(
+                storage=storage,
+                knowledge=knowledge,
+                quest_id=qid,
+                subject_id=selected_subject_id,
+            )
+
+            with st.container(border=True):
+                st.markdown("**Bước 1 — Sao chép Prompt của Phần này và dán vào Gemini**")
+                st.caption(
+                    f"Tích hợp {pkt['chunks_count']} đoạn tài liệu [SOURCE] từ kho D:\\ngoại · "
+                    f"Độ dài tối ưu {pkt['char_count']:,} ký tự · Chế độ ma sát não cao."
+                )
+                bc1, bc2 = st.columns(2)
+                with bc1:
+                    render_copy_button(
+                        pkt["prompt"],
+                        f"Sao chép Prompt Phần {q_obj['part']}",
+                        key=f"ev_copy_prompt_{qid}",
+                        primary=True,
+                    )
+                with bc2:
+                    st.link_button("Mở Gemini để chiến", effective_gem_url, type="secondary", use_container_width=True)
+
+                with st.expander("Xem trước Prompt (hoặc copy dự phòng)", expanded=False):
+                    st.code(pkt["prompt"], language="markdown")
+
+            with st.container(border=True):
+                st.markdown("**Bước 2 — Chốt Ải & Nhận XP về App**")
+                st.caption("Học xong (hoặc muốn chốt ải), nhắn lệnh dưới cho Gemini rồi dán khối JSON trả về vào ô bên dưới:")
+                render_copy_button(
+                    "HOÀN THÀNH ẢI",
+                    "Sao chép lệnh: HOÀN THÀNH ẢI",
+                    key=f"ev_copy_end_{qid}",
+                    primary=False,
+                )
+                raw_ev_sync = st.text_area(
+                    "Dán khối EVENT_SYNC_V1 từ Gemini:",
+                    height=130,
+                    placeholder='{"schema": "EVENT_SYNC_V1", "quest_id": "...", "score": 8.5, "max_combo": 4, ...}',
+                    key=f"ev_sync_in_{qid}",
+                )
+                sc1, sc2 = st.columns([2.0, 1.4])
+                with sc1:
+                    if st.button("Nhận XP từ JSON Gemini", key=f"ev_sync_btn_{qid}", type="primary", use_container_width=True):
+                        try:
+                            res = ingest_event_sync_result(storage, qid, raw_ev_sync)
+                            auto_sync_cloud_backup(cfg, storage, force=True)
+                            st.session_state["ev_last_reward"] = res
+                            if q_obj["kind"] == "boss":
+                                st.balloons()
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
+                with sc2:
+                    if not done_info:
+                        if st.button("Đánh dấu Đã vượt ải (nhanh)", key=f"ev_quick_done_{qid}", use_container_width=True):
+                            res = complete_quest(storage, qid, score=8.0, max_combo=3, summary="Hoàn thành nhanh trên App")
+                            auto_sync_cloud_backup(cfg, storage, force=True)
+                            st.session_state["ev_last_reward"] = res
+                            if q_obj["kind"] == "boss":
+                                st.balloons()
+                            st.rerun()
+                    else:
+                        if st.button("Chơi lại Ải này (Reset)", key=f"ev_reset_{qid}", use_container_width=True):
+                            reset_quest(storage, qid)
+                            auto_sync_cloud_backup(cfg, storage, force=True)
+                            st.rerun()
+
+    last_rw = st.session_state.pop("ev_last_reward", None)
+    if last_rw:
+        st.toast(
+            f"Vượt {last_rw['quest_title']}! +{last_rw['earned_xp']} XP · Tổng {last_rw['total_xp']} XP ({last_rw['rank']['title']})"
+        )
+
+    weak_traps = ev_progress.get("weak_traps") or []
+    with st.expander(f"Sổ Bẫy Câu Hỏi Phụ Cần Nhớ ({len(weak_traps)} bẫy đã ghi nhận)", expanded=False):
+        if not weak_traps:
+            st.caption("Chưa có bẫy nào bị ghi nhận. Khi bạn dán JSON từ Gemini về, các bẫy bạn còn ngập ngừng sẽ tự động gom vào đây để rà lại sáng 30/12.")
+        else:
+            for trap in reversed(weak_traps):
+                st.markdown(f"- {trap}")
 
 
 # ==============================================================================
